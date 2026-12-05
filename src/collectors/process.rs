@@ -7,10 +7,12 @@ use std::time::{Duration, Instant};
 
 use crate::model::ProcessInfo;
 
-/// Number of past ticks retained for sliding-window CPU% calculation.
-/// With a 1s sample interval this matches `top`'s 3s averaging window, giving
-/// ~0.3% resolution instead of coarse 1.0% jiffy steps while still updating every 1s.
-const CPU_WINDOW_TICKS: usize = 3;
+/// Target averaging window for per-process CPU% (matches `top`'s 3s default for
+/// ~0.3% resolution instead of coarse 1.0% jiffy steps).
+const MIN_CPU_WINDOW: Duration = Duration::from_secs(3);
+
+/// Small jitter tolerance so a 1000ms ticker aligns cleanly with a 3000ms process interval.
+const INTERVAL_JITTER_MARGIN: Duration = Duration::from_millis(50);
 
 /// Fallback interval between `/proc/<pid>/fd` scans when kernel `v3d` `gpu_stats` is unavailable.
 const GPU_FD_FALLBACK_INTERVAL: Duration = Duration::from_secs(5);
@@ -52,26 +54,39 @@ impl Candidate {
 #[derive(Debug)]
 pub struct ProcessCollector {
     top_n: usize,
+    refresh_interval: Duration,
+    max_history_entries: usize,
     page_size: u64,
     clk_tck: f64,
     has_dri: bool,
     history: VecDeque<(Instant, HashMap<u32, PrevProcSample>)>,
     spare_map: Option<HashMap<u32, PrevProcSample>>,
     candidates: Vec<Candidate>,
+    cached_processes: Vec<ProcessInfo>,
+    last_scan: Option<Instant>,
     last_gpu_fd_scan: Option<Instant>,
     fd_path_buf: String,
 }
 
 impl ProcessCollector {
-    pub fn new(top_n: usize) -> Self {
+    pub fn new(top_n: usize, refresh_interval: Duration) -> Self {
+        let interval_ms = refresh_interval.as_millis().max(1);
+        let max_history_entries = MIN_CPU_WINDOW
+            .as_millis()
+            .div_ceil(interval_ms)
+            .clamp(1, 10) as usize;
         Self {
             top_n,
+            refresh_interval,
+            max_history_entries,
             page_size: system_page_size(),
             clk_tck: system_clk_tck(),
             has_dri: Path::new("/dev/dri").exists(),
-            history: VecDeque::with_capacity(CPU_WINDOW_TICKS + 1),
+            history: VecDeque::with_capacity(max_history_entries + 1),
             spare_map: None,
             candidates: Vec::with_capacity(192),
+            cached_processes: Vec::with_capacity(top_n),
+            last_scan: None,
             last_gpu_fd_scan: None,
             fd_path_buf: String::with_capacity(64),
         }
@@ -79,6 +94,8 @@ impl ProcessCollector {
 
     /// Collect top-N processes.
     ///
+    /// Reuses the cached process list between `refresh_interval` ticks so `/proc`
+    /// is not rescanned every second while core metrics still stream at 1s.
     /// When `has_v3d_stats` is true and `gpu_active` is false, `/proc/<pid>/fd` scanning
     /// is skipped completely because the kernel GPU counters confirm zero GPU work.
     pub fn collect(&mut self, has_v3d_stats: bool, gpu_active: bool) -> Vec<ProcessInfo> {
@@ -87,6 +104,14 @@ impl ProcessCollector {
         }
 
         let now = Instant::now();
+        let effective_interval = self.refresh_interval.saturating_sub(INTERVAL_JITTER_MARGIN);
+        if let Some(last) = self.last_scan
+            && now.duration_since(last) < effective_interval
+        {
+            return self.cached_processes.clone();
+        }
+        self.last_scan = Some(now);
+
         let scan_gpu_fds = self.has_dri
             && if has_v3d_stats {
                 gpu_active
@@ -100,8 +125,8 @@ impl ProcessCollector {
             self.last_gpu_fd_scan = Some(now);
         }
 
-        // Reuse the previously evicted HashMap while keeping all CPU_WINDOW_TICKS
-        // past snapshots available during `scan_proc` for a full 3-second window.
+        // Reuse the previously evicted HashMap while keeping all past window
+        // snapshots available during `scan_proc`.
         let mut next_samples = self
             .spare_map
             .take()
@@ -111,7 +136,7 @@ impl ProcessCollector {
         self.candidates.clear();
         self.scan_proc(now, scan_gpu_fds, &mut next_samples);
 
-        if self.history.len() >= CPU_WINDOW_TICKS {
+        if self.history.len() >= self.max_history_entries {
             self.spare_map = self.history.pop_front().map(|(_, m)| m);
         }
         self.history.push_back((now, next_samples));
@@ -125,11 +150,13 @@ impl ProcessCollector {
                 .then_with(|| a.pid.cmp(&b.pid))
         });
 
-        self.candidates
+        self.cached_processes = self
+            .candidates
             .iter()
             .take(self.top_n)
             .map(Candidate::to_process_info)
-            .collect()
+            .collect();
+        self.cached_processes.clone()
     }
 
     #[cfg(unix)]

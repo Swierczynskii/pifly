@@ -22,7 +22,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let config = Config::parse();
-    let collector = LinuxCollector::new(config.top_processes as usize, config.enable_smartctl);
+    let collector = LinuxCollector::with_process_interval(
+        config.top_processes as usize,
+        config.process_interval(),
+        config.enable_smartctl,
+    );
     let hub = TelemetryHub::new(Box::new(collector), config.sample_interval());
     let app = api::router(hub);
 
@@ -30,6 +34,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!(
         bind = %config.bind,
         interval_ms = config.interval_ms,
+        process_interval_ms = config.process_interval_ms,
         top_processes = config.top_processes,
         enable_smartctl = config.enable_smartctl,
         "rpi-monitor listening (idle until clients connect)"

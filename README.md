@@ -88,6 +88,7 @@ All options can be passed as CLI flags or environment variables:
 |---|---|---|---|
 | `--bind` | `RPI_MONITOR_BIND` | `0.0.0.0:9100` | Listen address and port |
 | `--interval-ms` | `RPI_MONITOR_INTERVAL_MS` | `1000` | Sampling interval while streaming (`100..=60000` ms) |
+| `--process-interval-ms` | `RPI_MONITOR_PROCESS_INTERVAL_MS` | `3000` | Interval between `/proc` process table rescans (`100..=60000` ms) |
 | `--top-processes` | `RPI_MONITOR_TOP_PROCESSES` | `15` | Max top processes included (`0` disables `/proc` scan) |
 | `--enable-smartctl` | `RPI_MONITOR_ENABLE_SMARTCTL` | `false` | Optional `smartctl` fallback for SATA/USB drive temperatures (cached 30s) |
 | — | `RUST_LOG` | `info` | Log level (`error`, `warn`, `info`, `debug`) |

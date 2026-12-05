@@ -119,13 +119,8 @@ impl TelemetryHub {
 
     /// Collect static system information on demand.
     pub async fn system_info(&self) -> SystemInfo {
-        let collector = Arc::clone(&self.collector);
-        tokio::task::spawn_blocking(move || {
-            let guard = collector.lock().expect("collector lock poisoned");
-            guard.collect_system_info()
-        })
-        .await
-        .expect("system_info task panicked")
+        let guard = self.collector.lock().expect("collector lock poisoned");
+        guard.collect_system_info()
     }
 
     /// Return a telemetry snapshot.
@@ -144,17 +139,12 @@ impl TelemetryHub {
             }
         }
 
-        self.collect_frame().await.snapshot
+        self.collect_frame().snapshot
     }
 
-    async fn collect_frame(&self) -> TelemetryFrame {
-        let collector = Arc::clone(&self.collector);
-        tokio::task::spawn_blocking(move || {
-            let mut guard = collector.lock().expect("collector lock poisoned");
-            TelemetryFrame::from_snapshot(guard.collect_snapshot())
-        })
-        .await
-        .expect("collect_snapshot task panicked")
+    fn collect_frame(&self) -> TelemetryFrame {
+        let mut guard = self.collector.lock().expect("collector lock poisoned");
+        TelemetryFrame::from_snapshot(guard.collect_snapshot())
     }
 
     fn release_listener(&self) {
@@ -185,11 +175,7 @@ async fn run_sampler(hub: Arc<TelemetryHub>, mut stop_rx: oneshot::Receiver<()>)
             biased;
             _ = &mut stop_rx => break,
             _ = ticker.tick() => {
-                let frame = tokio::select! {
-                    biased;
-                    _ = &mut stop_rx => break,
-                    frame = hub.collect_frame() => frame,
-                };
+                let frame = hub.collect_frame();
 
                 {
                     let mut state = hub.state.lock().expect("hub state lock poisoned");

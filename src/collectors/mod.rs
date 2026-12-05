@@ -7,6 +7,8 @@ pub mod storage;
 pub mod system;
 pub mod thermal;
 
+use std::time::Duration;
+
 use crate::collector::{now_unix_ms, TelemetryCollector};
 use crate::collectors::cpu::CpuCollector;
 use crate::collectors::gpu::GpuCollector;
@@ -30,13 +32,21 @@ pub struct LinuxCollector {
 
 impl LinuxCollector {
     pub fn new(top_processes: usize, enable_smartctl: bool) -> Self {
+        Self::with_process_interval(top_processes, Duration::from_secs(3), enable_smartctl)
+    }
+
+    pub fn with_process_interval(
+        top_processes: usize,
+        process_interval: Duration,
+        enable_smartctl: bool,
+    ) -> Self {
         Self {
             cpu: CpuCollector::default(),
             storage: StorageCollector::default(),
             network: NetworkCollector::default(),
             thermal: ThermalCollector::new(enable_smartctl),
             gpu: GpuCollector::new(),
-            process: ProcessCollector::new(top_processes),
+            process: ProcessCollector::new(top_processes, process_interval),
         }
     }
 }
