@@ -2,9 +2,14 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use crate::collectors::thermal::parse_millidegrees;
 use crate::model::{GpuEngineUsage, GpuMetrics};
+
+/// Minimum interval between `vcgencmd` subprocess invocations (`fork+exec` is
+/// the single most expensive part of 1-second polling on Raspberry Pi).
+const VCGENCMD_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default)]
 pub struct GpuCollector {
@@ -13,6 +18,14 @@ pub struct GpuCollector {
     v3d_stats_path: Option<PathBuf>,
     probed_drm: bool,
     drm_model: Option<String>,
+    /// Static GPU memory split (`vcgencmd get_mem gpu`), probed once.
+    probed_gpu_mem: bool,
+    cached_gpu_mem: Option<u64>,
+    /// Cached `vcgencmd` clock & throttle readings (refreshed every 5s).
+    last_vcgencmd_poll: Option<Instant>,
+    cached_clock_mhz: Option<f64>,
+    cached_throttled: Option<u32>,
+    has_vcgencmd: Option<bool>,
 }
 
 impl GpuCollector {
@@ -29,14 +42,41 @@ impl GpuCollector {
             self.drm_model = model;
         }
 
-        let vcgencmd_temp = run_vcgencmd(&["measure_temp"]).and_then(|s| parse_vcgencmd_temp(&s));
-        let vcgencmd_clock = run_vcgencmd(&["measure_clock", "v3d"])
-            .or_else(|| run_vcgencmd(&["measure_clock", "core"]))
-            .and_then(|s| parse_vcgencmd_clock_mhz(&s));
-        let vcgencmd_mem =
-            run_vcgencmd(&["get_mem", "gpu"]).and_then(|s| parse_vcgencmd_mem_bytes(&s));
-        let throttled =
-            run_vcgencmd(&["get_throttled"]).and_then(|s| parse_vcgencmd_throttled(&s));
+        // Probe static GPU memory split once at startup.
+        if !self.probed_gpu_mem {
+            self.probed_gpu_mem = true;
+            if let Some(raw) = self.run_vcgencmd_checked(&["get_mem", "gpu"]) {
+                self.cached_gpu_mem = parse_vcgencmd_mem_bytes(&raw);
+            }
+        }
+
+        // Refresh slow `vcgencmd` subprocess calls at most every 5 seconds.
+        let should_poll_vcgencmd = self.has_vcgencmd != Some(false)
+            && self
+                .last_vcgencmd_poll
+                .is_none_or(|t| t.elapsed() >= VCGENCMD_POLL_INTERVAL);
+
+        if should_poll_vcgencmd {
+            self.last_vcgencmd_poll = Some(Instant::now());
+            self.cached_clock_mhz = self
+                .run_vcgencmd_checked(&["measure_clock", "v3d"])
+                .or_else(|| self.run_vcgencmd_checked(&["measure_clock", "core"]))
+                .and_then(|s| parse_vcgencmd_clock_mhz(&s));
+            self.cached_throttled = self
+                .run_vcgencmd_checked(&["get_throttled"])
+                .and_then(|s| parse_vcgencmd_throttled(&s));
+        }
+
+        // Read SoC/GPU temperature directly from sysfs (zero subprocess overhead);
+        // only fall back to `vcgencmd measure_temp` if thermal_zone0 is absent.
+        let gpu_temp = read_soc_thermal_zone_temp().or_else(|| {
+            if should_poll_vcgencmd {
+                self.run_vcgencmd_checked(&["measure_temp"])
+                    .and_then(|s| parse_vcgencmd_temp(&s))
+            } else {
+                None
+            }
+        });
 
         let engines = self.collect_v3d_engines();
         let utilization_percent = engines
@@ -44,21 +84,20 @@ impl GpuCollector {
             .map(|e| e.utilization_percent)
             .reduce(f32::max);
 
-        let has_any = vcgencmd_temp.is_some()
-            || vcgencmd_clock.is_some()
-            || vcgencmd_mem.is_some()
-            || !engines.is_empty()
-            || self.drm_model.is_some();
+        let is_pi_gpu = self.drm_model.is_some()
+            || self.cached_clock_mhz.is_some()
+            || self.cached_gpu_mem.is_some()
+            || !engines.is_empty();
 
-        let gpu = if has_any {
+        let gpu = if is_pi_gpu {
             Some(GpuMetrics {
                 model: self
                     .drm_model
                     .clone()
-                    .or_else(|| vcgencmd_temp.map(|_| "Raspberry Pi VideoCore".to_string())),
-                temperature_celsius: vcgencmd_temp,
-                clock_mhz: vcgencmd_clock,
-                memory_total_bytes: vcgencmd_mem,
+                    .or_else(|| Some("Raspberry Pi VideoCore".to_string())),
+                temperature_celsius: gpu_temp,
+                clock_mhz: self.cached_clock_mhz,
+                memory_total_bytes: self.cached_gpu_mem,
                 memory_used_bytes: None,
                 utilization_percent,
                 engines,
@@ -67,7 +106,27 @@ impl GpuCollector {
             None
         };
 
-        (gpu, throttled)
+        (gpu, self.cached_throttled)
+    }
+
+    fn run_vcgencmd_checked(&mut self, args: &[&str]) -> Option<String> {
+        if self.has_vcgencmd == Some(false) {
+            return None;
+        }
+        match Command::new("vcgencmd").args(args).output() {
+            Ok(output) => {
+                self.has_vcgencmd = Some(true);
+                if !output.status.success() {
+                    return None;
+                }
+                let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if text.is_empty() { None } else { Some(text) }
+            }
+            Err(_) => {
+                self.has_vcgencmd = Some(false);
+                None
+            }
+        }
     }
 
     fn collect_v3d_engines(&mut self) -> Vec<GpuEngineUsage> {
@@ -109,6 +168,11 @@ impl GpuCollector {
     }
 }
 
+fn read_soc_thermal_zone_temp() -> Option<f32> {
+    let raw = fs::read_to_string("/sys/class/thermal/thermal_zone0/temp").ok()?;
+    parse_millidegrees(&raw)
+}
+
 fn discover_v3d_drm(drm_base: &Path) -> (Option<PathBuf>, Option<String>) {
     let Ok(entries) = fs::read_dir(drm_base) else {
         return (None, None);
@@ -145,15 +209,6 @@ fn discover_v3d_drm(drm_base: &Path) -> (Option<PathBuf>, Option<String>) {
     }
 
     (None, None)
-}
-
-fn run_vcgencmd(args: &[&str]) -> Option<String> {
-    let output = Command::new("vcgencmd").args(args).output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if text.is_empty() { None } else { Some(text) }
 }
 
 /// Parses `temp=48.2'C` -> `48.2`.

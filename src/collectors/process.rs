@@ -73,7 +73,7 @@ impl ProcessCollector {
             };
 
             let gpu_ns = if self.has_dri {
-                read_proc_gpu_ns(&proc_dir.join("fdinfo"))
+                read_proc_gpu_ns(&proc_dir)
             } else {
                 None
             };
@@ -174,19 +174,25 @@ pub fn parse_proc_pid_stat(content: &str) -> Option<ParsedProcStat> {
     })
 }
 
-/// Inspect `/proc/[pid]/fdinfo/*` for DRM GPU engine runtime (`drm-engine-*` lines).
-fn read_proc_gpu_ns(fdinfo_dir: &Path) -> Option<u64> {
-    let entries = fs::read_dir(fdinfo_dir).ok()?;
+/// Inspect `/proc/[pid]/fd/*` symlinks and only read `/proc/[pid]/fdinfo/<fd>`
+/// for descriptors pointing to `/dev/dri/*` (avoids opening hundreds of unrelated
+/// procfs files on every tick).
+fn read_proc_gpu_ns(proc_dir: &Path) -> Option<u64> {
+    let entries = fs::read_dir(proc_dir.join("fd")).ok()?;
+    let fdinfo_dir = proc_dir.join("fdinfo");
     let mut seen_clients = HashSet::new();
     let mut total_gpu_ns: Option<u64> = None;
 
     for entry in entries.flatten() {
-        let Ok(content) = fs::read_to_string(entry.path()) else {
+        let Ok(target) = fs::read_link(entry.path()) else {
             continue;
         };
-        if !content.contains("drm-engine-") {
+        if !target.starts_with("/dev/dri") {
             continue;
         }
+        let Ok(content) = fs::read_to_string(fdinfo_dir.join(entry.file_name())) else {
+            continue;
+        };
         if let Some((client_id, engine_ns)) = parse_drm_fdinfo(&content) {
             if let Some(id) = client_id
                 && !seen_clients.insert(id)

@@ -13,7 +13,7 @@ use crate::collectors::gpu::GpuCollector;
 use crate::collectors::memory::collect_memory;
 use crate::collectors::network::NetworkCollector;
 use crate::collectors::process::ProcessCollector;
-use crate::collectors::storage::{collect_filesystems, StorageCollector};
+use crate::collectors::storage::StorageCollector;
 use crate::collectors::system::{collect_system_info, collect_uptime_seconds};
 use crate::collectors::thermal::ThermalCollector;
 use crate::model::{SystemInfo, TelemetrySnapshot};
@@ -66,7 +66,7 @@ impl TelemetryCollector for LinuxCollector {
             memory: collect_memory(),
             temperatures: self.thermal.collect_temperatures(),
             storage,
-            filesystems: collect_filesystems(),
+            filesystems: self.storage.collect_filesystems(),
             network: self.network.collect(),
             gpu,
             processes: self.process.collect(),

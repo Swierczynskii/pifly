@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::model::{FilesystemUsage, StorageDevice};
 
 const SECTOR_SIZE_BYTES: u64 = 512;
+const FILESYSTEM_CACHE_TTL: Duration = Duration::from_secs(5);
 
 const IGNORED_FS_TYPES: &[&str] = &[
     "autofs",
@@ -43,6 +44,8 @@ pub struct DiskCounters {
 pub struct StorageCollector {
     prev_counters: HashMap<String, DiskCounters>,
     prev_time: Option<Instant>,
+    model_cache: HashMap<String, Option<String>>,
+    fs_cache: Option<(Instant, Vec<FilesystemUsage>)>,
 }
 
 impl StorageCollector {
@@ -78,9 +81,15 @@ impl StorageCollector {
                 _ => (0.0, 0.0),
             };
 
+            let model = self
+                .model_cache
+                .entry(name.clone())
+                .or_insert_with(|| read_block_model(name))
+                .clone();
+
             devices.push(StorageDevice {
                 name: name.clone(),
-                model: read_block_model(name),
+                model,
                 temperature_celsius: None,
                 read_bytes_per_sec: read_bps,
                 write_bytes_per_sec: write_bps,
@@ -90,6 +99,17 @@ impl StorageCollector {
         self.prev_counters = current;
         self.prev_time = Some(now);
         devices
+    }
+
+    pub fn collect_filesystems(&mut self) -> Vec<FilesystemUsage> {
+        if let Some((cached_at, cached)) = &self.fs_cache
+            && cached_at.elapsed() < FILESYSTEM_CACHE_TTL
+        {
+            return cached.clone();
+        }
+        let fresh = collect_filesystems();
+        self.fs_cache = Some((Instant::now(), fresh.clone()));
+        fresh
     }
 }
 
