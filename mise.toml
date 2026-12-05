@@ -1,0 +1,9 @@
+# Project tools. Run `mise trust && mise install` after cloning.
+
+[tools."http:tk"]
+# https://github.com/wedow/ticket (single bash script, no release binaries)
+# When bumping the version, update the checksum too.
+version = "0.3.2"
+url = "https://raw.githubusercontent.com/wedow/ticket/v{{ version }}/ticket"
+checksum = "sha256:408f2c113ecc3bc071507593a78386f1b4cc743be6491c9e9f2627efd4d9902b"
+bin = "tk"
