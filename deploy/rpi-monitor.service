@@ -1,0 +1,24 @@
+[Unit]
+Description=Raspberry Pi On-Demand Telemetry Monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/rpi-monitor
+Environment=RUST_LOG=info
+EnvironmentFile=-/etc/default/rpi-monitor
+Restart=on-failure
+RestartSec=3
+
+# Minimal privileges: `video` group allows `vcgencmd` without root.
+DynamicUser=yes
+SupplementaryGroups=video
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target
