@@ -1,0 +1,285 @@
+use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
+use std::fs;
+use std::time::Instant;
+
+use crate::model::{FilesystemUsage, StorageDevice};
+
+const SECTOR_SIZE_BYTES: u64 = 512;
+
+const IGNORED_FS_TYPES: &[&str] = &[
+    "autofs",
+    "bpf",
+    "cgroup",
+    "cgroup2",
+    "configfs",
+    "debugfs",
+    "devpts",
+    "devtmpfs",
+    "efivarfs",
+    "fusectl",
+    "hugetlbfs",
+    "mqueue",
+    "nsfs",
+    "overlay",
+    "proc",
+    "pstore",
+    "ramfs",
+    "rpc_pipefs",
+    "securityfs",
+    "squashfs",
+    "sysfs",
+    "tmpfs",
+    "tracefs",
+];
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DiskCounters {
+    pub read_sectors: u64,
+    pub write_sectors: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct StorageCollector {
+    prev_counters: HashMap<String, DiskCounters>,
+    prev_time: Option<Instant>,
+}
+
+impl StorageCollector {
+    pub fn collect_devices(&mut self) -> Vec<StorageDevice> {
+        let now = Instant::now();
+        let elapsed_secs = self
+            .prev_time
+            .map(|t| now.duration_since(t).as_secs_f64())
+            .filter(|&s| s > 0.0);
+
+        let current = fs::read_to_string("/proc/diskstats")
+            .map(|s| parse_diskstats(&s))
+            .unwrap_or_default();
+
+        let mut devices = Vec::with_capacity(current.len());
+        let mut names: Vec<&String> = current.keys().collect();
+        names.sort();
+
+        for name in names {
+            let curr = current[name];
+            let (read_bps, write_bps) = match (elapsed_secs, self.prev_counters.get(name)) {
+                (Some(dt), Some(prev)) => {
+                    let read_bytes = curr
+                        .read_sectors
+                        .saturating_sub(prev.read_sectors)
+                        .saturating_mul(SECTOR_SIZE_BYTES);
+                    let write_bytes = curr
+                        .write_sectors
+                        .saturating_sub(prev.write_sectors)
+                        .saturating_mul(SECTOR_SIZE_BYTES);
+                    (read_bytes as f64 / dt, write_bytes as f64 / dt)
+                }
+                _ => (0.0, 0.0),
+            };
+
+            devices.push(StorageDevice {
+                name: name.clone(),
+                model: read_block_model(name),
+                temperature_celsius: None,
+                read_bytes_per_sec: read_bps,
+                write_bytes_per_sec: write_bps,
+            });
+        }
+
+        self.prev_counters = current;
+        self.prev_time = Some(now);
+        devices
+    }
+}
+
+pub fn collect_filesystems() -> Vec<FilesystemUsage> {
+    let Ok(mounts_raw) = fs::read_to_string("/proc/mounts") else {
+        return Vec::new();
+    };
+    let entries = parse_mounts(&mounts_raw);
+    let mut result = Vec::new();
+    let mut seen_mounts = HashSet::new();
+
+    for (device, mount_point, fs_type) in entries {
+        if !seen_mounts.insert(mount_point.clone()) {
+            continue;
+        }
+        if let Some((total, used, available)) = statvfs_usage(&mount_point)
+            && total > 0
+        {
+            result.push(FilesystemUsage {
+                mount_point,
+                device,
+                fs_type,
+                total_bytes: total,
+                used_bytes: used,
+                available_bytes: available,
+            });
+        }
+    }
+
+    result
+}
+
+pub fn parse_mounts(content: &str) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(device), Some(mount_point), Some(fs_type)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if IGNORED_FS_TYPES.contains(&fs_type) {
+            continue;
+        }
+        if !device.starts_with('/') && !device.contains(':') {
+            continue;
+        }
+        out.push((
+            device.to_string(),
+            unescape_mount_path(mount_point),
+            fs_type.to_string(),
+        ));
+    }
+    out
+}
+
+fn unescape_mount_path(raw: &str) -> String {
+    raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
+#[cfg(unix)]
+fn statvfs_usage(mount_point: &str) -> Option<(u64, u64, u64)> {
+    let c_path = CString::new(mount_point).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    let frsize = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    let total = (stat.f_blocks as u64).saturating_mul(frsize);
+    let free = (stat.f_bfree as u64).saturating_mul(frsize);
+    let available = (stat.f_bavail as u64).saturating_mul(frsize);
+    let used = total.saturating_sub(free);
+    Some((total, used, available))
+}
+
+#[cfg(not(unix))]
+fn statvfs_usage(_mount_point: &str) -> Option<(u64, u64, u64)> {
+    None
+}
+
+pub fn parse_diskstats(content: &str) -> HashMap<String, DiskCounters> {
+    let mut out = HashMap::new();
+    for line in content.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 10 {
+            continue;
+        }
+        let name = parts[2];
+        if !is_whole_disk(name) {
+            continue;
+        }
+        let Ok(read_sectors) = parts[5].parse::<u64>() else {
+            continue;
+        };
+        let Ok(write_sectors) = parts[9].parse::<u64>() else {
+            continue;
+        };
+        out.insert(
+            name.to_string(),
+            DiskCounters {
+                read_sectors,
+                write_sectors,
+            },
+        );
+    }
+    out
+}
+
+/// Returns true for whole physical/virtual block devices (excludes partitions, loop, ram, zram).
+pub fn is_whole_disk(name: &str) -> bool {
+    if name.starts_with("nvme") {
+        // Whole NVMe namespaces look like `nvme0n1`; partitions look like `nvme0n1p1`.
+        return name.contains('n') && !name.contains('p');
+    }
+    if name.starts_with("mmcblk") {
+        // Whole SD/eMMC cards look like `mmcblk0`; partitions look like `mmcblk0p1`.
+        return !name.contains('p') && !name.contains("boot") && !name.contains("rpmb");
+    }
+    if name.starts_with("sd") || name.starts_with("vd") || name.starts_with("hd") {
+        // Whole disks look like `sda`, `vda`; partitions have trailing digits (`sda1`).
+        return !name.ends_with(|c: char| c.is_ascii_digit());
+    }
+    false
+}
+
+fn read_block_model(device: &str) -> Option<String> {
+    let path = format!("/sys/block/{device}/device/model");
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_whole_disks_only() {
+        assert!(is_whole_disk("nvme0n1"));
+        assert!(!is_whole_disk("nvme0n1p1"));
+        assert!(is_whole_disk("mmcblk0"));
+        assert!(!is_whole_disk("mmcblk0p2"));
+        assert!(!is_whole_disk("mmcblk0boot0"));
+        assert!(is_whole_disk("sda"));
+        assert!(!is_whole_disk("sda1"));
+        assert!(!is_whole_disk("loop0"));
+        assert!(!is_whole_disk("zram0"));
+    }
+
+    #[test]
+    fn parses_diskstats_fixture() {
+        let fixture = "\
+ 179       0 mmcblk0 100 0 2000 50 40 0 800 20 0 10 70
+ 179       1 mmcblk0p1 10 0 200 5 4 0 80 2 0 1 7
+ 259       0 nvme0n1 500 0 16000 100 250 0 8000 50 0 20 150
+   7       0 loop0 0 0 0 0 0 0 0 0 0 0 0
+";
+        let stats = parse_diskstats(fixture);
+        assert_eq!(stats.len(), 2);
+        assert_eq!(stats["mmcblk0"].read_sectors, 2000);
+        assert_eq!(stats["mmcblk0"].write_sectors, 800);
+        assert_eq!(stats["nvme0n1"].read_sectors, 16000);
+        assert_eq!(stats["nvme0n1"].write_sectors, 8000);
+    }
+
+    #[test]
+    fn parses_mounts_filtering_virtual_fs() {
+        let fixture = "\
+proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
+/dev/mmcblk0p2 / ext4 rw,noatime 0 0
+/dev/mmcblk0p1 /boot/firmware vfat rw,relatime 0 0
+tmpfs /run tmpfs rw,nosuid,nodev 0 0
+/dev/nvme0n1p1 /mnt/my\\040drive ext4 rw 0 0
+";
+        let mounts = parse_mounts(fixture);
+        assert_eq!(mounts.len(), 3);
+        assert_eq!(mounts[0].1, "/");
+        assert_eq!(mounts[1].1, "/boot/firmware");
+        assert_eq!(mounts[2].1, "/mnt/my drive");
+    }
+}

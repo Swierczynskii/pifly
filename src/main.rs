@@ -4,7 +4,7 @@ use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 use rpi_monitor::api;
-use rpi_monitor::collector::StubCollector;
+use rpi_monitor::collectors::LinuxCollector;
 use rpi_monitor::config::Config;
 use rpi_monitor::hub::TelemetryHub;
 
@@ -17,7 +17,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let config = Config::parse();
-    let hub = TelemetryHub::new(Box::new(StubCollector), config.sample_interval());
+    let hub = TelemetryHub::new(Box::new(LinuxCollector::new()), config.sample_interval());
     let app = api::router(hub);
 
     let listener = TcpListener::bind(config.bind).await?;
