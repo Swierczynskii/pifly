@@ -17,7 +17,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let config = Config::parse();
-    let hub = TelemetryHub::new(Box::new(LinuxCollector::new()), config.sample_interval());
+    let collector = LinuxCollector::new(config.enable_smartctl);
+    let hub = TelemetryHub::new(Box::new(collector), config.sample_interval());
     let app = api::router(hub);
 
     let listener = TcpListener::bind(config.bind).await?;
