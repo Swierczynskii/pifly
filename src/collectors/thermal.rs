@@ -10,9 +10,18 @@ use crate::model::{StorageDevice, TemperatureReading};
 
 const SMARTCTL_CACHE_TTL: Duration = Duration::from_secs(30);
 
+#[derive(Debug, Clone)]
+struct DiscoveredSensor {
+    label: String,
+    source: String,
+    path: PathBuf,
+}
+
 #[derive(Debug)]
 pub struct ThermalCollector {
     enable_smartctl: bool,
+    sensors: Option<Vec<DiscoveredSensor>>,
+    block_hwmon_cache: HashMap<String, Option<PathBuf>>,
     smartctl_cache: HashMap<String, (Instant, Option<f32>)>,
 }
 
@@ -20,15 +29,32 @@ impl ThermalCollector {
     pub fn new(enable_smartctl: bool) -> Self {
         Self {
             enable_smartctl,
+            sensors: None,
+            block_hwmon_cache: HashMap::new(),
             smartctl_cache: HashMap::new(),
         }
     }
 
-    pub fn collect_temperatures(&self) -> Vec<TemperatureReading> {
-        let mut readings = Vec::new();
-        readings.extend(collect_thermal_zones(Path::new("/sys/class/thermal")));
-        readings.extend(collect_hwmon(Path::new("/sys/class/hwmon")));
-        readings.sort_by(|a, b| a.source.cmp(&b.source).then(a.label.cmp(&b.label)));
+    pub fn collect_temperatures(&mut self) -> Vec<TemperatureReading> {
+        let sensors = self.sensors.get_or_insert_with(|| {
+            let mut list = discover_thermal_zones(Path::new("/sys/class/thermal"));
+            list.extend(discover_hwmon(Path::new("/sys/class/hwmon")));
+            list.sort_by(|a, b| a.source.cmp(&b.source).then(a.label.cmp(&b.label)));
+            list
+        });
+
+        let mut readings = Vec::with_capacity(sensors.len());
+        for s in sensors.iter() {
+            if let Ok(raw) = fs::read_to_string(&s.path)
+                && let Some(celsius) = parse_millidegrees(&raw)
+            {
+                readings.push(TemperatureReading {
+                    label: s.label.clone(),
+                    source: s.source.clone(),
+                    celsius,
+                });
+            }
+        }
         readings
     }
 
@@ -36,7 +62,16 @@ impl ThermalCollector {
     /// (NVMe / `drivetemp`, no root needed) with optional `smartctl` fallback.
     pub fn enrich_storage_temperatures(&mut self, devices: &mut [StorageDevice]) {
         for dev in devices.iter_mut() {
-            if let Some(temp) = read_block_hwmon_temp(&dev.name) {
+            let hwmon_path = self
+                .block_hwmon_cache
+                .entry(dev.name.clone())
+                .or_insert_with(|| find_block_hwmon_temp_path(&dev.name))
+                .clone();
+
+            if let Some(path) = hwmon_path
+                && let Ok(raw) = fs::read_to_string(path)
+                && let Some(temp) = parse_millidegrees(&raw)
+            {
                 dev.temperature_celsius = Some(temp);
                 continue;
             }
@@ -61,7 +96,7 @@ impl ThermalCollector {
     }
 }
 
-pub fn collect_thermal_zones(base: &Path) -> Vec<TemperatureReading> {
+fn discover_thermal_zones(base: &Path) -> Vec<DiscoveredSensor> {
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(base) else {
         return out;
@@ -76,29 +111,27 @@ pub fn collect_thermal_zones(base: &Path) -> Vec<TemperatureReading> {
             continue;
         }
         let path = entry.path();
-        let Ok(raw_temp) = fs::read_to_string(path.join("temp")) else {
+        let temp_path = path.join("temp");
+        if !temp_path.exists() {
             continue;
-        };
-        let Some(celsius) = parse_millidegrees(&raw_temp) else {
-            continue;
-        };
+        }
         let label = fs::read_to_string(path.join("type"))
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| name_str.to_string());
 
-        out.push(TemperatureReading {
+        out.push(DiscoveredSensor {
             label,
             source: format!("thermal/{name_str}"),
-            celsius,
+            path: temp_path,
         });
     }
 
     out
 }
 
-pub fn collect_hwmon(base: &Path) -> Vec<TemperatureReading> {
+fn discover_hwmon(base: &Path) -> Vec<DiscoveredSensor> {
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(base) else {
         return out;
@@ -126,12 +159,6 @@ pub fn collect_hwmon(base: &Path) -> Vec<TemperatureReading> {
             if !prefix.starts_with("temp") {
                 continue;
             }
-            let Ok(raw_temp) = fs::read_to_string(file.path()) else {
-                continue;
-            };
-            let Some(celsius) = parse_millidegrees(&raw_temp) else {
-                continue;
-            };
 
             let sensor_label = fs::read_to_string(hwmon_dir.join(format!("{prefix}_label")))
                 .ok()
@@ -143,10 +170,10 @@ pub fn collect_hwmon(base: &Path) -> Vec<TemperatureReading> {
                 None => format!("{chip_name}: {prefix}"),
             };
 
-            out.push(TemperatureReading {
+            out.push(DiscoveredSensor {
                 label,
                 source: format!("hwmon/{chip_name}/{prefix}"),
-                celsius,
+                path: file.path(),
             });
         }
     }
@@ -154,12 +181,9 @@ pub fn collect_hwmon(base: &Path) -> Vec<TemperatureReading> {
     out
 }
 
-/// Read temperature for a block device (e.g. `nvme0n1` or `sda`) from sysfs hwmon without root.
-pub fn read_block_hwmon_temp(device_name: &str) -> Option<f32> {
+fn find_block_hwmon_temp_path(device_name: &str) -> Option<PathBuf> {
     let candidates = [
         PathBuf::from(format!("/sys/block/{device_name}/device/hwmon")),
-        // NVMe namespaces live under `/sys/block/nvme0n1/device` which points to `nvme0`,
-        // whose hwmon may be under `device/hwmon` or `device/device/hwmon`.
         PathBuf::from(format!("/sys/block/{device_name}/device/device/hwmon")),
     ];
 
@@ -169,10 +193,8 @@ pub fn read_block_hwmon_temp(device_name: &str) -> Option<f32> {
         };
         for entry in entries.flatten() {
             let temp_path = entry.path().join("temp1_input");
-            if let Ok(raw) = fs::read_to_string(temp_path)
-                && let Some(c) = parse_millidegrees(&raw)
-            {
-                return Some(c);
+            if temp_path.exists() {
+                return Some(temp_path);
             }
         }
     }
@@ -205,7 +227,6 @@ pub fn parse_smartctl_json(json: &str) -> Option<f32> {
 }
 
 fn query_smartctl_temp(device_name: &str) -> Option<f32> {
-    // Only allow simple device names like `sda`, `nvme0n1`, `mmcblk0`.
     if !device_name
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
@@ -218,8 +239,6 @@ fn query_smartctl_temp(device_name: &str) -> Option<f32> {
         .output()
         .ok()?;
 
-    // smartctl uses bitmask exit codes (e.g. non-zero even when JSON is valid),
-    // so attempt parsing stdout whenever it is non-empty.
     let stdout = String::from_utf8_lossy(&output.stdout);
     parse_smartctl_json(&stdout)
 }

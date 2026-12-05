@@ -42,11 +42,26 @@ pub struct TelemetrySnapshot {
 pub struct CpuMetrics {
     pub total_usage_percent: f32,
     pub per_core_usage_percent: Vec<f32>,
+    #[serde(default)]
+    pub breakdown: CpuBreakdown,
     pub load_avg_1m: f64,
     pub load_avg_5m: f64,
     pub load_avg_15m: f64,
     pub frequency_mhz: Option<f64>,
     pub throttled_flags: Option<u32>,
+}
+
+/// Detailed `top`-like CPU time breakdown percentages.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CpuBreakdown {
+    pub user_percent: f32,
+    pub nice_percent: f32,
+    pub system_percent: f32,
+    pub idle_percent: f32,
+    pub iowait_percent: f32,
+    pub irq_percent: f32,
+    pub softirq_percent: f32,
+    pub steal_percent: f32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

@@ -269,6 +269,9 @@ def lpad($w):
 
 def round1: ((. * 10 | round) / 10);
 
+def fmt1:
+  ((. * 10 | round) / 10 | tostring) | if contains(".") then . else . + ".0" end;
+
 def bar($pct; $width):
   (($pct | if . < 0 then 0 elif . > 100 then 100 else . end) * $width / 100 | round) as $filled |
   pct_color($pct) + ("█" * $filled) + c_dim + ("░" * ($width - $filled)) + c_reset;
@@ -316,15 +319,27 @@ $sys as $s |
 
 # CPU
 (
-  "\n" + c_blue + "CPU" + c_reset + "\n" +
+  ($snap.cpu.breakdown // {}) as $bd |
+  "\n" + c_blue + "CPU" + c_reset +
+  (if ($bd | length) > 0 then
+    "  " + c_dim + "%Cpu(s): " + c_reset +
+    "\(($bd.user_percent // 0) | fmt1) us, " +
+    "\(($bd.system_percent // 0) | fmt1) sy, " +
+    "\(($bd.nice_percent // 0) | fmt1) ni, " +
+    "\(($bd.idle_percent // 0) | fmt1) id, " +
+    "\(($bd.iowait_percent // 0) | fmt1) wa, " +
+    "\(($bd.irq_percent // 0) | fmt1) hi, " +
+    "\(($bd.softirq_percent // 0) | fmt1) si, " +
+    "\(($bd.steal_percent // 0) | fmt1) st"
+   else "" end) + "\n" +
   "  Total  [" + bar($snap.cpu.total_usage_percent; 24) + "] " +
-    (($snap.cpu.total_usage_percent | round1 | tostring) + "%" | lpad(6)) + "\n" +
+    (($snap.cpu.total_usage_percent | fmt1) + "%" | lpad(6)) + "\n" +
   (
     $snap.cpu.per_core_usage_percent
     | to_entries
     | map(
         "  Core " + (.key | tostring) + " [" + bar(.value; 24) + "] " +
-        ((.value | round1 | tostring) + "%" | lpad(6))
+        ((.value | fmt1) + "%" | lpad(6))
       )
     | join("\n")
   )
@@ -435,8 +450,8 @@ $sys as $s |
     | map(
         "  " + (.pid | lpad(7)) + "  " + (.name | rpad(20)) + " " +
         (.state | rpad(3)) +
-        ((.cpu_percent | round1 | tostring) | lpad(7)) +
-        ((if .gpu_percent != null then (.gpu_percent | round1 | tostring) else "-" end) | lpad(7)) +
+        ((.cpu_percent | fmt1) | lpad(7)) +
+        ((if .gpu_percent != null then (.gpu_percent | fmt1) else "-" end) | lpad(7)) +
         (.memory_rss_bytes | fmt_bytes | lpad(11)) +
         (.threads | lpad(5))
       )

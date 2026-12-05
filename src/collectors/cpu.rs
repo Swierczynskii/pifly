@@ -1,22 +1,66 @@
 use std::fs;
 
-use crate::model::CpuMetrics;
+use crate::model::{CpuBreakdown, CpuMetrics};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CpuTimes {
-    pub total: u64,
+    pub user: u64,
+    pub nice: u64,
+    pub system: u64,
     pub idle: u64,
+    pub iowait: u64,
+    pub irq: u64,
+    pub softirq: u64,
+    pub steal: u64,
 }
 
 impl CpuTimes {
+    pub fn total(self) -> u64 {
+        self.user
+            .saturating_add(self.nice)
+            .saturating_add(self.system)
+            .saturating_add(self.idle)
+            .saturating_add(self.iowait)
+            .saturating_add(self.irq)
+            .saturating_add(self.softirq)
+            .saturating_add(self.steal)
+    }
+
+    pub fn idle_all(self) -> u64 {
+        self.idle.saturating_add(self.iowait)
+    }
+
     pub fn usage_percent(prev: Self, curr: Self) -> f32 {
-        let total_delta = curr.total.saturating_sub(prev.total);
+        let total_delta = curr.total().saturating_sub(prev.total());
         if total_delta == 0 {
             return 0.0;
         }
-        let idle_delta = curr.idle.saturating_sub(prev.idle);
+        let idle_delta = curr.idle_all().saturating_sub(prev.idle_all());
         let active = total_delta.saturating_sub(idle_delta);
         ((active as f64 / total_delta as f64) * 100.0).clamp(0.0, 100.0) as f32
+    }
+
+    pub fn breakdown(prev: Self, curr: Self) -> CpuBreakdown {
+        let total_delta = curr.total().saturating_sub(prev.total());
+        if total_delta == 0 {
+            return CpuBreakdown {
+                idle_percent: 100.0,
+                ..CpuBreakdown::default()
+            };
+        }
+        let pct = |a: u64, b: u64| -> f32 {
+            ((b.saturating_sub(a) as f64 / total_delta as f64) * 100.0).clamp(0.0, 100.0) as f32
+        };
+        CpuBreakdown {
+            user_percent: pct(prev.user, curr.user),
+            nice_percent: pct(prev.nice, curr.nice),
+            system_percent: pct(prev.system, curr.system),
+            idle_percent: pct(prev.idle, curr.idle),
+            iowait_percent: pct(prev.iowait, curr.iowait),
+            irq_percent: pct(prev.irq, curr.irq),
+            softirq_percent: pct(prev.softirq, curr.softirq),
+            steal_percent: pct(prev.steal, curr.steal),
+        }
     }
 }
 
@@ -32,9 +76,18 @@ impl CpuCollector {
             .map(|s| parse_proc_stat(&s))
             .unwrap_or_default();
 
-        let total_usage_percent = match (self.prev_total, total_times) {
-            (Some(prev), Some(curr)) => CpuTimes::usage_percent(prev, curr),
-            _ => 0.0,
+        let (total_usage_percent, breakdown) = match (self.prev_total, total_times) {
+            (Some(prev), Some(curr)) => (
+                CpuTimes::usage_percent(prev, curr),
+                CpuTimes::breakdown(prev, curr),
+            ),
+            _ => (
+                0.0,
+                CpuBreakdown {
+                    idle_percent: 100.0,
+                    ..CpuBreakdown::default()
+                },
+            ),
         };
         self.prev_total = total_times;
 
@@ -59,6 +112,7 @@ impl CpuCollector {
         CpuMetrics {
             total_usage_percent,
             per_core_usage_percent,
+            breakdown,
             load_avg_1m,
             load_avg_5m,
             load_avg_15m,
@@ -96,9 +150,16 @@ fn parse_cpu_line<'a>(parts: impl Iterator<Item = &'a str>) -> Option<CpuTimes> 
     if vals.len() < 4 {
         return None;
     }
-    let idle = vals[3].saturating_add(vals.get(4).copied().unwrap_or(0));
-    let total = vals.iter().copied().fold(0u64, u64::saturating_add);
-    Some(CpuTimes { total, idle })
+    Some(CpuTimes {
+        user: vals[0],
+        nice: vals[1],
+        system: vals[2],
+        idle: vals[3],
+        iowait: vals.get(4).copied().unwrap_or(0),
+        irq: vals.get(5).copied().unwrap_or(0),
+        softirq: vals.get(6).copied().unwrap_or(0),
+        steal: vals.get(7).copied().unwrap_or(0),
+    })
 }
 
 pub fn parse_loadavg(content: &str) -> Option<(f64, f64, f64)> {
@@ -122,7 +183,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_proc_stat_and_computes_usage() {
+    fn parses_proc_stat_and_computes_usage_and_breakdown() {
         let snap1 = "\
 cpu  100 0 100 800 0 0 0 0 0 0
 cpu0 50 0 50 400 0 0 0 0 0 0
@@ -130,7 +191,7 @@ cpu1 50 0 50 400 0 0 0 0 0 0
 intr 12345
 ";
         let snap2 = "\
-cpu  150 0 150 900 0 0 0 0 0 0
+cpu  140 10 130 890 10 5 15 0 0 0
 cpu0 100 0 50 450 0 0 0 0 0 0
 cpu1 50 0 100 450 0 0 0 0 0 0
 ";
@@ -139,6 +200,16 @@ cpu1 50 0 100 450 0 0 0 0 0 0
 
         let usage = CpuTimes::usage_percent(t1.unwrap(), t2.unwrap());
         assert!((usage - 50.0).abs() < 0.01);
+
+        let bd = CpuTimes::breakdown(t1.unwrap(), t2.unwrap());
+        assert!((bd.user_percent - 20.0).abs() < 0.01);
+        assert!((bd.nice_percent - 5.0).abs() < 0.01);
+        assert!((bd.system_percent - 15.0).abs() < 0.01);
+        assert!((bd.idle_percent - 45.0).abs() < 0.01);
+        assert!((bd.iowait_percent - 5.0).abs() < 0.01);
+        assert!((bd.irq_percent - 2.5).abs() < 0.01);
+        assert!((bd.softirq_percent - 7.5).abs() < 0.01);
+
         assert_eq!(c1.len(), 2);
         assert_eq!(c2.len(), 2);
         assert!((CpuTimes::usage_percent(c1[0], c2[0]) - 50.0).abs() < 0.01);

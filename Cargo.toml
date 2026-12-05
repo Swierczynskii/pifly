@@ -25,4 +25,4 @@ tower = { version = "0.5", features = ["util"] }
 lto = "thin"
 codegen-units = 1
 strip = true
-opt-level = "s"
+opt-level = 3

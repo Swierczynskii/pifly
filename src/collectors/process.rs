@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
 use std::time::Instant;
 
@@ -52,8 +53,9 @@ impl ProcessCollector {
             return Vec::new();
         };
 
-        let mut next_samples = HashMap::new();
-        let mut procs = Vec::new();
+        let mut next_samples = HashMap::with_capacity(self.prev_samples.len());
+        let mut procs = Vec::with_capacity(self.prev_samples.len().max(64));
+        let mut stat_buf = String::with_capacity(512);
 
         for entry in entries.flatten() {
             let fname = entry.file_name();
@@ -65,14 +67,19 @@ impl ProcessCollector {
             };
 
             let proc_dir = entry.path();
-            let Ok(stat_raw) = fs::read_to_string(proc_dir.join("stat")) else {
+            stat_buf.clear();
+            let Ok(mut stat_file) = File::open(proc_dir.join("stat")) else {
                 continue;
             };
-            let Some(parsed) = parse_proc_pid_stat(&stat_raw) else {
+            if stat_file.read_to_string(&mut stat_buf).is_err() {
+                continue;
+            }
+            let Some(parsed) = parse_proc_pid_stat(&stat_buf) else {
                 continue;
             };
 
-            let gpu_ns = if self.has_dri {
+            // Skip DRM fd scan for kernel threads (`rss_pages == 0`) — they never hold GPU fds.
+            let gpu_ns = if self.has_dri && parsed.rss_pages > 0 {
                 read_proc_gpu_ns(&proc_dir)
             } else {
                 None
