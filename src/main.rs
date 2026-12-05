@@ -8,7 +8,7 @@ use rpi_monitor::collectors::LinuxCollector;
 use rpi_monitor::config::Config;
 use rpi_monitor::hub::TelemetryHub;
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
