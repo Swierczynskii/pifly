@@ -10,8 +10,7 @@ use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use tower_http::cors::CorsLayer;
-use tower_http::trace::TraceLayer;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use crate::hub::TelemetryHub;
 use crate::model::{HealthResponse, ProcessInfo, SystemInfo, TelemetrySnapshot};
@@ -25,7 +24,6 @@ pub fn router(hub: Arc<TelemetryHub>) -> Router {
         .route("/api/ws", get(ws_handler))
         .route("/api/stream", get(sse_handler))
         .layer(CorsLayer::permissive())
-        .layer(TraceLayer::new_for_http())
         .with_state(hub)
 }
 
@@ -99,19 +97,12 @@ async fn handle_ws(socket: WebSocket, hub: Arc<TelemetryHub>) {
 
     loop {
         tokio::select! {
-            maybe_snap = sub.next() => {
-                let Some(snap) = maybe_snap else {
+            maybe_frame = sub.next_frame() => {
+                let Some(frame) = maybe_frame else {
                     break;
                 };
-                match serde_json::to_string(&*snap) {
-                    Ok(payload) => {
-                        if ws_tx.send(Message::Text(payload.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        warn!(error = %err, "failed to serialize telemetry snapshot");
-                    }
+                if ws_tx.send(Message::Text((*frame.json).clone().into())).await.is_err() {
+                    break;
                 }
             }
             incoming = ws_rx.next() => {
@@ -141,9 +132,8 @@ async fn sse_handler(
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
     let sub = hub.subscribe();
     let stream = futures_util::stream::unfold(sub, |mut sub| async move {
-        let snap = sub.next().await?;
-        let data = serde_json::to_string(&*snap).unwrap_or_else(|_| "{}".to_string());
-        let event = Event::default().event("telemetry").data(data);
+        let frame = sub.next_frame().await?;
+        let event = Event::default().event("telemetry").data((*frame.json).clone());
         Some((Ok(event), sub))
     });
 

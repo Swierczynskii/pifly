@@ -58,6 +58,7 @@ impl TelemetryCollector for LinuxCollector {
         self.thermal.enrich_storage_temperatures(&mut storage);
         let (gpu, throttled_flags) = self.gpu.collect();
         cpu.throttled_flags = throttled_flags;
+        let has_v3d_stats = self.gpu.has_engine_stats();
         let gpu_active = gpu
             .as_ref()
             .and_then(|g| g.utilization_percent)
@@ -73,7 +74,7 @@ impl TelemetryCollector for LinuxCollector {
             filesystems: self.storage.collect_filesystems(),
             network: self.network.collect(),
             gpu,
-            processes: self.process.collect(gpu_active),
+            processes: self.process.collect(has_v3d_stats, gpu_active),
         }
     }
 }

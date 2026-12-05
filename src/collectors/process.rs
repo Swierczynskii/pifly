@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::CStr;
 use std::fmt::Write as _;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -12,7 +12,7 @@ use crate::model::ProcessInfo;
 /// ~0.3% resolution instead of coarse 1.0% jiffy steps while still updating every 1s.
 const CPU_WINDOW_TICKS: usize = 3;
 
-/// Interval between fallback `/proc/<pid>/fd` scans when no GPU engine stats are active.
+/// Fallback interval between `/proc/<pid>/fd` scans when kernel `v3d` `gpu_stats` is unavailable.
 const GPU_FD_FALLBACK_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy)]
@@ -21,6 +21,7 @@ struct PrevProcSample {
     gpu_ns: Option<u64>,
 }
 
+#[derive(Debug)]
 struct Candidate {
     pid: u32,
     name_buf: [u8; 32],
@@ -33,7 +34,7 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn into_process_info(self) -> ProcessInfo {
+    fn to_process_info(&self) -> ProcessInfo {
         let name = String::from_utf8_lossy(&self.name_buf[..self.name_len as usize]).into_owned();
         let state = (self.state as char).to_string();
         ProcessInfo {
@@ -55,8 +56,8 @@ pub struct ProcessCollector {
     clk_tck: f64,
     has_dri: bool,
     history: VecDeque<(Instant, HashMap<u32, PrevProcSample>)>,
+    candidates: Vec<Candidate>,
     last_gpu_fd_scan: Option<Instant>,
-    path_buf: String,
     fd_path_buf: String,
 }
 
@@ -68,54 +69,95 @@ impl ProcessCollector {
             clk_tck: system_clk_tck(),
             has_dri: Path::new("/dev/dri").exists(),
             history: VecDeque::with_capacity(CPU_WINDOW_TICKS + 1),
+            candidates: Vec::with_capacity(192),
             last_gpu_fd_scan: None,
-            path_buf: String::with_capacity(64),
             fd_path_buf: String::with_capacity(64),
         }
     }
 
-    pub fn collect(&mut self, gpu_active: bool) -> Vec<ProcessInfo> {
+    /// Collect top-N processes.
+    ///
+    /// When `has_v3d_stats` is true and `gpu_active` is false, `/proc/<pid>/fd` scanning
+    /// is skipped completely because the kernel GPU counters confirm zero GPU work.
+    pub fn collect(&mut self, has_v3d_stats: bool, gpu_active: bool) -> Vec<ProcessInfo> {
         if self.top_n == 0 {
             return Vec::new();
         }
 
         let now = Instant::now();
         let scan_gpu_fds = self.has_dri
-            && (gpu_active
-                || self
-                    .last_gpu_fd_scan
-                    .is_none_or(|t| now.duration_since(t) >= GPU_FD_FALLBACK_INTERVAL));
+            && if has_v3d_stats {
+                gpu_active
+            } else {
+                gpu_active
+                    || self
+                        .last_gpu_fd_scan
+                        .is_none_or(|t| now.duration_since(t) >= GPU_FD_FALLBACK_INTERVAL)
+            };
         if scan_gpu_fds {
             self.last_gpu_fd_scan = Some(now);
         }
 
-        let Ok(entries) = fs::read_dir("/proc") else {
-            return Vec::new();
+        // Reuse the evicted HashMap instead of allocating/freeing one every tick.
+        let mut next_samples = if self.history.len() >= CPU_WINDOW_TICKS {
+            let mut old = self.history.pop_front().unwrap().1;
+            old.clear();
+            old
+        } else {
+            HashMap::with_capacity(192)
         };
 
-        let expected = self.history.back().map_or(160, |(_, m)| m.len());
-        let mut next_samples = HashMap::with_capacity(expected);
-        let mut candidates = Vec::with_capacity(expected);
+        self.candidates.clear();
+        self.scan_proc(now, scan_gpu_fds, &mut next_samples);
+        self.history.push_back((now, next_samples));
+
+        self.candidates.sort_by(|a, b| {
+            let a_score = a.cpu_percent + a.gpu_percent.unwrap_or(0.0);
+            let b_score = b.cpu_percent + b.gpu_percent.unwrap_or(0.0);
+            b_score
+                .total_cmp(&a_score)
+                .then_with(|| b.memory_rss_bytes.cmp(&a.memory_rss_bytes))
+                .then_with(|| a.pid.cmp(&b.pid))
+        });
+
+        self.candidates
+            .iter()
+            .take(self.top_n)
+            .map(Candidate::to_process_info)
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn scan_proc(
+        &mut self,
+        now: Instant,
+        scan_gpu_fds: bool,
+        next_samples: &mut HashMap<u32, PrevProcSample>,
+    ) {
+        let Some(proc_dir) = ProcDir::open() else {
+            return;
+        };
+        let proc_fd = proc_dir.fd();
+        let mut rel_path = [0u8; 32];
         let mut stat_bytes = [0u8; 512];
 
-        for entry in entries.flatten() {
-            let fname = entry.file_name();
-            let Some(pid_str) = fname.to_str() else {
-                continue;
-            };
-            let Ok(pid) = pid_str.parse::<u32>() else {
+        while let Some(name_bytes) = proc_dir.next_name() {
+            let Some(pid) = parse_ascii_u32(name_bytes) else {
                 continue;
             };
 
-            self.path_buf.clear();
-            let _ = write!(&mut self.path_buf, "/proc/{pid}/stat");
+            // Build "<pid>/stat\0" on the stack and open relative to `/proc` dirfd.
+            let name_len = name_bytes.len();
+            if name_len + 6 > rel_path.len() {
+                continue;
+            }
+            rel_path[..name_len].copy_from_slice(name_bytes);
+            rel_path[name_len..name_len + 6].copy_from_slice(b"/stat\0");
 
-            let Ok(mut stat_file) = File::open(&self.path_buf) else {
+            let n = read_small_file_at(proc_fd, &rel_path, &mut stat_bytes);
+            if n == 0 {
                 continue;
-            };
-            let Ok(n) = stat_file.read(&mut stat_bytes) else {
-                continue;
-            };
+            }
             let Ok(stat_str) = std::str::from_utf8(&stat_bytes[..n]) else {
                 continue;
             };
@@ -123,41 +165,14 @@ impl ProcessCollector {
                 continue;
             };
 
-            // Only scan DRM fds for userspace processes when GPU is active or on fallback interval.
             let gpu_ns = if scan_gpu_fds && parsed.rss_pages > 0 {
                 read_proc_gpu_ns(pid, &mut self.fd_path_buf)
             } else {
                 None
             };
 
-            // Find the oldest sample in our sliding window that contains this PID
-            // (up to CPU_WINDOW_TICKS ticks ago) for smooth, `top`-like CPU% precision.
-            let mut cpu_percent = 0.0f32;
-            let mut gpu_percent = gpu_ns.map(|_| 0.0f32);
-
-            for (prev_time, prev_map) in &self.history {
-                if let Some(prev) = prev_map.get(&pid) {
-                    let dt = now.duration_since(*prev_time);
-                    let dt_secs = dt.as_secs_f64();
-                    if dt_secs > 0.0 {
-                        let tick_delta = parsed.cpu_ticks.saturating_sub(prev.cpu_ticks);
-                        cpu_percent =
-                            ((tick_delta as f64 / self.clk_tck) / dt_secs * 100.0).max(0.0) as f32;
-
-                        if let (Some(prev_gpu), Some(curr_gpu)) = (prev.gpu_ns, gpu_ns) {
-                            let dt_ns = dt.as_nanos() as u64;
-                            if dt_ns > 0 {
-                                let delta_ns = curr_gpu.saturating_sub(prev_gpu);
-                                gpu_percent = Some(
-                                    ((delta_ns as f64 / dt_ns as f64) * 100.0).clamp(0.0, 100.0)
-                                        as f32,
-                                );
-                            }
-                        }
-                    }
-                    break;
-                }
-            }
+            let (cpu_percent, gpu_percent) =
+                self.compute_percentages(now, pid, parsed.cpu_ticks, gpu_ns);
 
             next_samples.insert(
                 pid,
@@ -168,14 +183,14 @@ impl ProcessCollector {
             );
 
             let mut name_buf = [0u8; 32];
-            let name_bytes = parsed.comm.as_bytes();
-            let name_len = name_bytes.len().min(name_buf.len());
-            name_buf[..name_len].copy_from_slice(&name_bytes[..name_len]);
+            let comm_bytes = parsed.comm.as_bytes();
+            let comm_len = comm_bytes.len().min(name_buf.len());
+            name_buf[..comm_len].copy_from_slice(&comm_bytes[..comm_len]);
 
-            candidates.push(Candidate {
+            self.candidates.push(Candidate {
                 pid,
                 name_buf,
-                name_len: name_len as u8,
+                name_len: comm_len as u8,
                 state: parsed.state.as_bytes().first().copied().unwrap_or(b'?'),
                 cpu_percent,
                 gpu_percent,
@@ -183,26 +198,118 @@ impl ProcessCollector {
                 threads: parsed.threads,
             });
         }
-
-        if self.history.len() >= CPU_WINDOW_TICKS {
-            self.history.pop_front();
-        }
-        self.history.push_back((now, next_samples));
-
-        candidates.sort_by(|a, b| {
-            let a_score = a.cpu_percent + a.gpu_percent.unwrap_or(0.0);
-            let b_score = b.cpu_percent + b.gpu_percent.unwrap_or(0.0);
-            b_score
-                .total_cmp(&a_score)
-                .then_with(|| b.memory_rss_bytes.cmp(&a.memory_rss_bytes))
-                .then_with(|| a.pid.cmp(&b.pid))
-        });
-        candidates.truncate(self.top_n);
-        candidates
-            .into_iter()
-            .map(Candidate::into_process_info)
-            .collect()
     }
+
+    #[cfg(not(unix))]
+    fn scan_proc(
+        &mut self,
+        _now: Instant,
+        _scan_gpu_fds: bool,
+        _next_samples: &mut HashMap<u32, PrevProcSample>,
+    ) {
+    }
+
+    fn compute_percentages(
+        &self,
+        now: Instant,
+        pid: u32,
+        cpu_ticks: u64,
+        gpu_ns: Option<u64>,
+    ) -> (f32, Option<f32>) {
+        let mut cpu_percent = 0.0f32;
+        let mut gpu_percent = gpu_ns.map(|_| 0.0f32);
+
+        for (prev_time, prev_map) in &self.history {
+            if let Some(prev) = prev_map.get(&pid) {
+                let dt = now.duration_since(*prev_time);
+                let dt_secs = dt.as_secs_f64();
+                if dt_secs > 0.0 {
+                    let tick_delta = cpu_ticks.saturating_sub(prev.cpu_ticks);
+                    cpu_percent =
+                        ((tick_delta as f64 / self.clk_tck) / dt_secs * 100.0).max(0.0) as f32;
+
+                    if let (Some(prev_gpu), Some(curr_gpu)) = (prev.gpu_ns, gpu_ns) {
+                        let dt_ns = dt.as_nanos() as u64;
+                        if dt_ns > 0 {
+                            let delta_ns = curr_gpu.saturating_sub(prev_gpu);
+                            gpu_percent = Some(
+                                ((delta_ns as f64 / dt_ns as f64) * 100.0).clamp(0.0, 100.0) as f32,
+                            );
+                        }
+                    }
+                }
+                break;
+            }
+        }
+
+        (cpu_percent, gpu_percent)
+    }
+}
+
+#[cfg(unix)]
+struct ProcDir(*mut libc::DIR);
+
+#[cfg(unix)]
+impl ProcDir {
+    fn open() -> Option<Self> {
+        let ptr = unsafe { libc::opendir(c"/proc".as_ptr()) };
+        if ptr.is_null() { None } else { Some(Self(ptr)) }
+    }
+
+    fn fd(&self) -> libc::c_int {
+        unsafe { libc::dirfd(self.0) }
+    }
+
+    fn next_name(&self) -> Option<&[u8]> {
+        let entry = unsafe { libc::readdir(self.0) };
+        if entry.is_null() {
+            return None;
+        }
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        Some(name.to_bytes())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcDir {
+    fn drop(&mut self) {
+        unsafe {
+            libc::closedir(self.0);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn read_small_file_at(dirfd: libc::c_int, rel_cpath: &[u8], buf: &mut [u8]) -> usize {
+    let fd = unsafe {
+        libc::openat(
+            dirfd,
+            rel_cpath.as_ptr().cast::<libc::c_char>(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return 0;
+    }
+    let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
+    unsafe {
+        libc::close(fd);
+    }
+    if n > 0 { n as usize } else { 0 }
+}
+
+fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val = 0u32;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+    }
+    Some(val)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -371,5 +478,12 @@ drm-engine-tfu: 0 ns
         let (client_id, total_ns) = parse_drm_fdinfo(fixture).expect("should parse drm fdinfo");
         assert_eq!(client_id.as_deref(), Some("42"));
         assert_eq!(total_ns, 4_000_000);
+    }
+
+    #[test]
+    fn parses_ascii_pid() {
+        assert_eq!(parse_ascii_u32(b"12345"), Some(12345));
+        assert_eq!(parse_ascii_u32(b"self"), None);
+        assert_eq!(parse_ascii_u32(b""), None);
     }
 }

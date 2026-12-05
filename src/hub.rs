@@ -11,11 +11,29 @@ use crate::model::{SystemInfo, TelemetrySnapshot};
 
 const BROADCAST_CAPACITY: usize = 16;
 
+/// A captured snapshot paired with its pre-serialized JSON payload so multiple
+/// streaming clients never serialize the same snapshot twice.
+#[derive(Debug, Clone)]
+pub struct TelemetryFrame {
+    pub snapshot: Arc<TelemetrySnapshot>,
+    pub json: Arc<String>,
+}
+
+impl TelemetryFrame {
+    fn from_snapshot(snapshot: TelemetrySnapshot) -> Self {
+        let json = serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_string());
+        Self {
+            snapshot: Arc::new(snapshot),
+            json: Arc::new(json),
+        }
+    }
+}
+
 struct HubState {
     active_listeners: usize,
     stop_tx: Option<oneshot::Sender<()>>,
     sampler_handle: Option<JoinHandle<()>>,
-    latest: Option<(Instant, Arc<TelemetrySnapshot>)>,
+    latest: Option<(Instant, TelemetryFrame)>,
 }
 
 /// On-demand telemetry hub.
@@ -26,7 +44,7 @@ struct HubState {
 pub struct TelemetryHub {
     collector: Arc<Mutex<Box<dyn TelemetryCollector>>>,
     interval: Duration,
-    tx: broadcast::Sender<Arc<TelemetrySnapshot>>,
+    tx: broadcast::Sender<TelemetryFrame>,
     state: Mutex<HubState>,
 }
 
@@ -87,7 +105,7 @@ impl TelemetryHub {
                 initial = None;
                 info!(interval_ms = self.interval.as_millis(), "first listener connected; started telemetry sampler");
             } else {
-                initial = state.latest.as_ref().map(|(_, snap)| Arc::clone(snap));
+                initial = state.latest.as_ref().map(|(_, frame)| frame.clone());
                 debug!(active_listeners = count, "listener connected");
             }
         }
@@ -119,26 +137,24 @@ impl TelemetryHub {
         {
             let state = self.state.lock().expect("hub state lock poisoned");
             if state.sampler_handle.is_some()
-                && let Some((captured_at, snap)) = &state.latest
+                && let Some((captured_at, frame)) = &state.latest
                 && captured_at.elapsed() <= self.interval
             {
-                return Arc::clone(snap);
+                return Arc::clone(&frame.snapshot);
             }
         }
 
-        self.collect_once().await
+        self.collect_frame().await.snapshot
     }
 
-    async fn collect_once(&self) -> Arc<TelemetrySnapshot> {
+    async fn collect_frame(&self) -> TelemetryFrame {
         let collector = Arc::clone(&self.collector);
-        let snapshot = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let mut guard = collector.lock().expect("collector lock poisoned");
-            guard.collect_snapshot()
+            TelemetryFrame::from_snapshot(guard.collect_snapshot())
         })
         .await
-        .expect("collect_snapshot task panicked");
-
-        Arc::new(snapshot)
+        .expect("collect_snapshot task panicked")
     }
 
     fn release_listener(&self) {
@@ -169,10 +185,10 @@ async fn run_sampler(hub: Arc<TelemetryHub>, mut stop_rx: oneshot::Receiver<()>)
             biased;
             _ = &mut stop_rx => break,
             _ = ticker.tick() => {
-                let snapshot = tokio::select! {
+                let frame = tokio::select! {
                     biased;
                     _ = &mut stop_rx => break,
-                    snap = hub.collect_once() => snap,
+                    frame = hub.collect_frame() => frame,
                 };
 
                 {
@@ -180,10 +196,10 @@ async fn run_sampler(hub: Arc<TelemetryHub>, mut stop_rx: oneshot::Receiver<()>)
                     if state.active_listeners == 0 {
                         break;
                     }
-                    state.latest = Some((Instant::now(), Arc::clone(&snapshot)));
+                    state.latest = Some((Instant::now(), frame.clone()));
                 }
 
-                let _ = hub.tx.send(snapshot);
+                let _ = hub.tx.send(frame);
             }
         }
     }
@@ -192,23 +208,20 @@ async fn run_sampler(hub: Arc<TelemetryHub>, mut stop_rx: oneshot::Receiver<()>)
 /// RAII handle for a live telemetry subscriber.
 pub struct Subscription {
     hub: Arc<TelemetryHub>,
-    rx: broadcast::Receiver<Arc<TelemetrySnapshot>>,
-    initial: Option<Arc<TelemetrySnapshot>>,
+    rx: broadcast::Receiver<TelemetryFrame>,
+    initial: Option<TelemetryFrame>,
 }
 
 impl Subscription {
-    /// Wait for the next telemetry snapshot.
-    ///
-    /// If a slow consumer lags behind, skipped frames are silently dropped and
-    /// the latest available snapshot is returned.
-    pub async fn next(&mut self) -> Option<Arc<TelemetrySnapshot>> {
-        if let Some(snap) = self.initial.take() {
-            return Some(snap);
+    /// Wait for the next telemetry frame (snapshot + pre-serialized JSON).
+    pub async fn next_frame(&mut self) -> Option<TelemetryFrame> {
+        if let Some(frame) = self.initial.take() {
+            return Some(frame);
         }
 
         loop {
             match self.rx.recv().await {
-                Ok(snapshot) => return Some(snapshot),
+                Ok(frame) => return Some(frame),
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     debug!(skipped, "telemetry subscriber lagged; skipping older snapshots");
                     continue;
@@ -216,6 +229,11 @@ impl Subscription {
                 Err(broadcast::error::RecvError::Closed) => return None,
             }
         }
+    }
+
+    /// Wait for the next telemetry snapshot.
+    pub async fn next(&mut self) -> Option<Arc<TelemetrySnapshot>> {
+        self.next_frame().await.map(|f| f.snapshot)
     }
 }
 

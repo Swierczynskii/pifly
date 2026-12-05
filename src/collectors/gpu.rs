@@ -9,7 +9,7 @@ use crate::model::{GpuEngineUsage, GpuMetrics};
 
 /// Minimum interval between `vcgencmd` subprocess invocations (`fork+exec` is
 /// the single most expensive part of 1-second polling on Raspberry Pi).
-const VCGENCMD_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const VCGENCMD_POLL_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Default)]
 pub struct GpuCollector {
@@ -31,6 +31,11 @@ pub struct GpuCollector {
 impl GpuCollector {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// True if kernel DRM `v3d` `gpu_stats` is exposed on this host.
+    pub fn has_engine_stats(&self) -> bool {
+        self.v3d_stats_path.is_some()
     }
 
     /// Collect GPU metrics and optional Raspberry Pi `vcgencmd get_throttled` bitmask.
@@ -193,8 +198,18 @@ fn discover_v3d_drm(drm_base: &Path) -> (Option<PathBuf>, Option<String>) {
             .find_map(|l| l.strip_prefix("DRIVER="))
             .map(str::trim);
 
-        let stats_path = card_path.join("gpu_stats");
-        if stats_path.exists() {
+        // On Raspberry Pi 4/5 kernels, v3d exposes `gpu_stats` under `card*/device/gpu_stats`.
+        let device_stats = card_path.join("device/gpu_stats");
+        let direct_stats = card_path.join("gpu_stats");
+        let stats_path = if device_stats.exists() {
+            Some(device_stats)
+        } else if direct_stats.exists() {
+            Some(direct_stats)
+        } else {
+            None
+        };
+
+        if let Some(stats_path) = stats_path {
             let model = match driver {
                 Some("v3d") => Some("VideoCore (v3d)".to_string()),
                 Some(d) => Some(d.to_string()),

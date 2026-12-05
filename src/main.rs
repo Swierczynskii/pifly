@@ -1,7 +1,7 @@
 use clap::Parser;
 use tokio::net::TcpListener;
 use tracing::info;
-use tracing_subscriber::EnvFilter;
+use tracing::level_filters::LevelFilter;
 
 use rpi_monitor::api;
 use rpi_monitor::collectors::LinuxCollector;
@@ -10,10 +10,15 @@ use rpi_monitor::hub::TelemetryHub;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let max_level = std::env::var("RUST_LOG")
+        .ok()
+        .as_deref()
+        .map(parse_log_level)
+        .unwrap_or(LevelFilter::INFO);
+
     tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
+        .with_max_level(max_level)
+        .with_ansi(false)
         .init();
 
     let config = Config::parse();
@@ -35,6 +40,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     Ok(())
+}
+
+fn parse_log_level(raw: &str) -> LevelFilter {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => LevelFilter::OFF,
+        "error" => LevelFilter::ERROR,
+        "warn" => LevelFilter::WARN,
+        "debug" => LevelFilter::DEBUG,
+        "trace" => LevelFilter::TRACE,
+        _ => LevelFilter::INFO,
+    }
 }
 
 async fn shutdown_signal() {
