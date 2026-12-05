@@ -59,17 +59,17 @@ A lightweight Bash TUI client is included in [`scripts/rpi-tui.sh`](scripts/rpi-
 
 ### Usage
 
-Pass the SSH user and host via CLI flags, environment variables, or omit them to be prompted interactively:
+Pass the SSH user and host via CLI flags, environment variables, or omit them on the first run to be prompted interactively — prompted values are automatically saved to `${XDG_CONFIG_HOME:-~/.config}/rpi-monitor/tui.env` (mode `600`) so subsequent runs connect without prompting (use `--reset-config` to clear):
 
 ```bash
-# CLI flags
+# Interactive first run (prompts once and saves for future runs)
+./scripts/rpi-tui.sh
+
+# CLI flags (override saved config and env vars)
 ./scripts/rpi-tui.sh --user <user> --host <host>
 
-# Environment variables
+# Environment variables (override saved config)
 RPI_USER=<user> RPI_HOST=<host> ./scripts/rpi-tui.sh
-
-# Interactive prompt (asks for SSH user and host)
-./scripts/rpi-tui.sh
 
 # Direct URL without SSH tunnel (e.g. LAN port or reverse proxy)
 ./scripts/rpi-tui.sh --url http://<host>:9100

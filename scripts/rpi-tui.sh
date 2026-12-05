@@ -8,12 +8,22 @@ set -euo pipefail
 # immediately returns to idle.
 # -----------------------------------------------------------------------------
 
-RPI_USER="${RPI_USER:-}"
-RPI_HOST="${RPI_HOST:-}"
-RPI_PORT="${RPI_PORT:-9100}"
-RPI_LOCAL_PORT="${RPI_LOCAL_PORT:-}"
-RPI_URL="${RPI_URL:-}"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/rpi-monitor"
+CONFIG_FILE="${CONFIG_DIR}/tui.env"
+
+ENV_RPI_USER="${RPI_USER:-}"
+ENV_RPI_HOST="${RPI_HOST:-}"
+ENV_RPI_PORT="${RPI_PORT:-}"
+ENV_RPI_LOCAL_PORT="${RPI_LOCAL_PORT:-}"
+ENV_RPI_URL="${RPI_URL:-}"
+
+RPI_USER=""
+RPI_HOST=""
+RPI_PORT="9100"
+RPI_LOCAL_PORT=""
+RPI_URL=""
 ONCE=0
+RESET_CONFIG=0
 
 usage() {
   cat <<'EOF'
@@ -22,7 +32,7 @@ rpi-tui.sh - Terminal UI client for rpi-monitor
 Usage:
   rpi-tui.sh [OPTIONS]
 
-Connection options (CLI flags override environment variables):
+Connection options (priority: CLI flags > env vars > saved config):
   -u, --user <USER>         SSH username on the Raspberry Pi (env: RPI_USER)
   -H, --host <HOST>         SSH hostname or IP of the Raspberry Pi (env: RPI_HOST)
   -p, --port <PORT>         Remote rpi-monitor port [default: 9100] (env: RPI_PORT)
@@ -32,11 +42,14 @@ Connection options (CLI flags override environment variables):
                             (e.g. http://<host>:9100 or https://<host>/monitor)
                             (env: RPI_URL)
       --once                Fetch a single snapshot, render once, and exit
+      --reset-config        Remove saved SSH user/host config and re-prompt
   -h, --help                Show this help message and exit
 
-Interactive fallback:
-  If neither --url nor both --user and --host (or RPI_USER / RPI_HOST) are set,
-  the script prompts interactively for SSH user and host when run in a terminal.
+Interactive fallback & saved config:
+  If neither --url nor both --user and --host (via CLI, env, or saved config)
+  are set, the script prompts interactively for SSH user and host and saves
+  them to ${XDG_CONFIG_HOME:-~/.config}/rpi-monitor/tui.env (mode 600) for
+  future runs.
 
 Requirements:
   Local machine:
@@ -48,31 +61,40 @@ Requirements:
     - rpi-monitor service running and listening on the configured port (default 9100)
 
 Examples:
+  rpi-tui.sh
   rpi-tui.sh --user <user> --host <host>
   RPI_USER=<user> RPI_HOST=<host> rpi-tui.sh
   rpi-tui.sh --url http://<host>:9100
 EOF
 }
 
+CLI_USER=""
+CLI_HOST=""
+CLI_PORT=""
+CLI_LOCAL_PORT=""
+CLI_URL=""
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -u|--user)
       [[ $# -ge 2 ]] || { echo "Error: $1 requires an argument" >&2; exit 1; }
-      RPI_USER="$2"; shift 2 ;;
+      CLI_USER="$2"; shift 2 ;;
     -H|--host)
       [[ $# -ge 2 ]] || { echo "Error: $1 requires an argument" >&2; exit 1; }
-      RPI_HOST="$2"; shift 2 ;;
+      CLI_HOST="$2"; shift 2 ;;
     -p|--port)
       [[ $# -ge 2 ]] || { echo "Error: $1 requires an argument" >&2; exit 1; }
-      RPI_PORT="$2"; shift 2 ;;
+      CLI_PORT="$2"; shift 2 ;;
     --local-port)
       [[ $# -ge 2 ]] || { echo "Error: $1 requires an argument" >&2; exit 1; }
-      RPI_LOCAL_PORT="$2"; shift 2 ;;
+      CLI_LOCAL_PORT="$2"; shift 2 ;;
     --url)
       [[ $# -ge 2 ]] || { echo "Error: $1 requires an argument" >&2; exit 1; }
-      RPI_URL="$2"; shift 2 ;;
+      CLI_URL="$2"; shift 2 ;;
     --once)
       ONCE=1; shift ;;
+    --reset-config)
+      RESET_CONFIG=1; shift ;;
     -h|--help)
       usage; exit 0 ;;
     *)
@@ -81,6 +103,30 @@ while [[ $# -gt 0 ]]; do
       exit 1 ;;
   esac
 done
+
+if (( RESET_CONFIG )); then
+  rm -f "$CONFIG_FILE"
+fi
+
+# 1) Load saved config if present.
+if [[ -f "$CONFIG_FILE" ]]; then
+  # shellcheck disable=SC1090
+  source "$CONFIG_FILE"
+fi
+
+# 2) Apply environment variable overrides.
+[[ -n "$ENV_RPI_USER" ]] && RPI_USER="$ENV_RPI_USER"
+[[ -n "$ENV_RPI_HOST" ]] && RPI_HOST="$ENV_RPI_HOST"
+[[ -n "$ENV_RPI_PORT" ]] && RPI_PORT="$ENV_RPI_PORT"
+[[ -n "$ENV_RPI_LOCAL_PORT" ]] && RPI_LOCAL_PORT="$ENV_RPI_LOCAL_PORT"
+[[ -n "$ENV_RPI_URL" ]] && RPI_URL="$ENV_RPI_URL"
+
+# 3) Apply CLI flag overrides.
+[[ -n "$CLI_USER" ]] && RPI_USER="$CLI_USER"
+[[ -n "$CLI_HOST" ]] && RPI_HOST="$CLI_HOST"
+[[ -n "$CLI_PORT" ]] && RPI_PORT="$CLI_PORT"
+[[ -n "$CLI_LOCAL_PORT" ]] && RPI_LOCAL_PORT="$CLI_LOCAL_PORT"
+[[ -n "$CLI_URL" ]] && RPI_URL="$CLI_URL"
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
@@ -100,22 +146,36 @@ check_deps() {
 
 check_deps
 
+save_config() {
+  mkdir -p "$CONFIG_DIR"
+  umask 077
+  {
+    printf 'RPI_USER=%q\n' "$RPI_USER"
+    printf 'RPI_HOST=%q\n' "$RPI_HOST"
+    printf 'RPI_PORT=%q\n' "$RPI_PORT"
+  } > "$CONFIG_FILE"
+  chmod 600 "$CONFIG_FILE"
+  echo "Saved connection settings to ${CONFIG_FILE}" >&2
+}
+
 # Prompt for user/host if not using direct URL and values are missing.
+PROMPTED=0
 if [[ -z "$RPI_URL" ]]; then
-  if [[ -z "$RPI_USER" ]]; then
-    if [[ -t 0 ]]; then
-      read -r -p "Raspberry Pi SSH user: " RPI_USER
-    fi
+  if [[ -z "$RPI_USER" && -t 0 ]]; then
+    read -r -p "Raspberry Pi SSH user: " RPI_USER
+    PROMPTED=1
   fi
-  if [[ -z "$RPI_HOST" ]]; then
-    if [[ -t 0 ]]; then
-      read -r -p "Raspberry Pi host / IP: " RPI_HOST
-    fi
+  if [[ -z "$RPI_HOST" && -t 0 ]]; then
+    read -r -p "Raspberry Pi host / IP: " RPI_HOST
+    PROMPTED=1
   fi
   if [[ -z "$RPI_USER" || -z "$RPI_HOST" ]]; then
     echo "Error: SSH user and host are required (or pass --url)." >&2
     echo "Run with --help for usage." >&2
     exit 1
+  fi
+  if (( PROMPTED )); then
+    save_config
   fi
 fi
 
