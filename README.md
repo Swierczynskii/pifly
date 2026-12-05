@@ -48,6 +48,38 @@ websocat ws://<pi-ip>:9100/api/ws
 
 ---
 
+## Terminal UI Client (`scripts/rpi-tui.sh`)
+
+A lightweight Bash TUI client is included in [`scripts/rpi-tui.sh`](scripts/rpi-tui.sh). It connects to `rpi-monitor` over an automatic temporary SSH tunnel (no extra firewall ports required) or a direct HTTP(S) URL, renders live CPU, memory, GPU, temperatures, storage, network, and top processes, and cleanly closes the stream on `Ctrl+C` so the Pi immediately returns to idle.
+
+### Requirements
+
+- **Local machine:** `bash` (4+), `curl`, `jq`, and `ssh` (unless using `--url`).
+- **Raspberry Pi:** `rpi-monitor` running and listening on the configured port (default `9100`).
+
+### Usage
+
+Pass the SSH user and host via CLI flags, environment variables, or omit them to be prompted interactively:
+
+```bash
+# CLI flags
+./scripts/rpi-tui.sh --user <user> --host <host>
+
+# Environment variables
+RPI_USER=<user> RPI_HOST=<host> ./scripts/rpi-tui.sh
+
+# Interactive prompt (asks for SSH user and host)
+./scripts/rpi-tui.sh
+
+# Direct URL without SSH tunnel (e.g. LAN port or reverse proxy)
+./scripts/rpi-tui.sh --url http://<host>:9100
+
+# Full options and requirements
+./scripts/rpi-tui.sh --help
+```
+
+---
+
 ## Configuration
 
 All options can be passed as CLI flags or environment variables:
