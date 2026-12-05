@@ -1,6 +1,6 @@
 [package]
 name = "rpi-monitor"
-version = "0.1.0"
+version = "0.0.3"
 edition = "2024"
 description = "Lightweight on-demand Raspberry Pi system telemetry service (REST + WebSocket + SSE)"
 license = "MIT"
