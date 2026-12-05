@@ -56,6 +56,7 @@ pub struct ProcessCollector {
     clk_tck: f64,
     has_dri: bool,
     history: VecDeque<(Instant, HashMap<u32, PrevProcSample>)>,
+    spare_map: Option<HashMap<u32, PrevProcSample>>,
     candidates: Vec<Candidate>,
     last_gpu_fd_scan: Option<Instant>,
     fd_path_buf: String,
@@ -69,6 +70,7 @@ impl ProcessCollector {
             clk_tck: system_clk_tck(),
             has_dri: Path::new("/dev/dri").exists(),
             history: VecDeque::with_capacity(CPU_WINDOW_TICKS + 1),
+            spare_map: None,
             candidates: Vec::with_capacity(192),
             last_gpu_fd_scan: None,
             fd_path_buf: String::with_capacity(64),
@@ -98,17 +100,20 @@ impl ProcessCollector {
             self.last_gpu_fd_scan = Some(now);
         }
 
-        // Reuse the evicted HashMap instead of allocating/freeing one every tick.
-        let mut next_samples = if self.history.len() >= CPU_WINDOW_TICKS {
-            let mut old = self.history.pop_front().unwrap().1;
-            old.clear();
-            old
-        } else {
-            HashMap::with_capacity(192)
-        };
+        // Reuse the previously evicted HashMap while keeping all CPU_WINDOW_TICKS
+        // past snapshots available during `scan_proc` for a full 3-second window.
+        let mut next_samples = self
+            .spare_map
+            .take()
+            .unwrap_or_else(|| HashMap::with_capacity(192));
+        next_samples.clear();
 
         self.candidates.clear();
         self.scan_proc(now, scan_gpu_fds, &mut next_samples);
+
+        if self.history.len() >= CPU_WINDOW_TICKS {
+            self.spare_map = self.history.pop_front().map(|(_, m)| m);
+        }
         self.history.push_back((now, next_samples));
 
         self.candidates.sort_by(|a, b| {
