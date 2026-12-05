@@ -10,8 +10,9 @@ use tower::ServiceExt;
 
 use rpi_monitor::api;
 use rpi_monitor::collector::TelemetryCollector;
+use rpi_monitor::collectors::LinuxCollector;
 use rpi_monitor::hub::TelemetryHub;
-use rpi_monitor::model::{HealthResponse, SystemInfo, TelemetrySnapshot};
+use rpi_monitor::model::{HealthResponse, ProcessInfo, SystemInfo, TelemetrySnapshot};
 
 struct CountingCollector {
     snapshot_calls: Arc<AtomicUsize>,
@@ -189,5 +190,41 @@ async fn sse_stream_emits_telemetry_and_stops_when_dropped() {
 
     drop(body);
     assert_eq!(hub.active_listeners(), 0);
+    assert!(!hub.is_sampler_running());
+}
+
+#[tokio::test]
+async fn live_linux_collector_and_processes_endpoint_work_without_root() {
+    let hub = TelemetryHub::new(Box::new(LinuxCollector::new(10, false)), Duration::from_secs(1));
+    let app = api::router(Arc::clone(&hub));
+
+    let resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/api/system").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let sys: SystemInfo = serde_json::from_slice(&body).unwrap();
+    assert!(sys.cpu_cores > 0);
+    assert!(sys.total_memory_bytes > 0);
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/processes?sort=mem&limit=5")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let procs: Vec<ProcessInfo> = serde_json::from_slice(&body).unwrap();
+    assert!(!procs.is_empty());
+    assert!(procs.len() <= 5);
+    for pair in procs.windows(2) {
+        assert!(pair[0].memory_rss_bytes >= pair[1].memory_rss_bytes);
+    }
     assert!(!hub.is_sampler_running());
 }

@@ -2,6 +2,7 @@ pub mod cpu;
 pub mod gpu;
 pub mod memory;
 pub mod network;
+pub mod process;
 pub mod storage;
 pub mod system;
 pub mod thermal;
@@ -11,6 +12,7 @@ use crate::collectors::cpu::CpuCollector;
 use crate::collectors::gpu::GpuCollector;
 use crate::collectors::memory::collect_memory;
 use crate::collectors::network::NetworkCollector;
+use crate::collectors::process::ProcessCollector;
 use crate::collectors::storage::{collect_filesystems, StorageCollector};
 use crate::collectors::system::{collect_system_info, collect_uptime_seconds};
 use crate::collectors::thermal::ThermalCollector;
@@ -23,23 +25,25 @@ pub struct LinuxCollector {
     network: NetworkCollector,
     thermal: ThermalCollector,
     gpu: GpuCollector,
+    process: ProcessCollector,
 }
 
 impl LinuxCollector {
-    pub fn new(enable_smartctl: bool) -> Self {
+    pub fn new(top_processes: usize, enable_smartctl: bool) -> Self {
         Self {
             cpu: CpuCollector::default(),
             storage: StorageCollector::default(),
             network: NetworkCollector::default(),
             thermal: ThermalCollector::new(enable_smartctl),
             gpu: GpuCollector::new(),
+            process: ProcessCollector::new(top_processes),
         }
     }
 }
 
 impl Default for LinuxCollector {
     fn default() -> Self {
-        Self::new(false)
+        Self::new(15, false)
     }
 }
 
@@ -65,7 +69,7 @@ impl TelemetryCollector for LinuxCollector {
             filesystems: collect_filesystems(),
             network: self.network.collect(),
             gpu,
-            processes: Vec::new(),
+            processes: self.process.collect(),
         }
     }
 }

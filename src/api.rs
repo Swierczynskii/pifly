@@ -2,24 +2,26 @@ use std::convert::Infallible;
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use tracing::{debug, warn};
 
 use crate::hub::TelemetryHub;
-use crate::model::{HealthResponse, SystemInfo, TelemetrySnapshot};
+use crate::model::{HealthResponse, ProcessInfo, SystemInfo, TelemetrySnapshot};
 
 pub fn router(hub: Arc<TelemetryHub>) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/system", get(system_info))
         .route("/api/snapshot", get(snapshot))
+        .route("/api/processes", get(processes))
         .route("/api/ws", get(ws_handler))
         .route("/api/stream", get(sse_handler))
         .layer(CorsLayer::permissive())
@@ -44,6 +46,44 @@ async fn system_info(State(hub): State<Arc<TelemetryHub>>) -> Json<SystemInfo> {
 async fn snapshot(State(hub): State<Arc<TelemetryHub>>) -> Json<TelemetrySnapshot> {
     let snap = hub.snapshot().await;
     Json((*snap).clone())
+}
+
+#[derive(Debug, Deserialize)]
+struct ProcessQuery {
+    sort: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn processes(
+    State(hub): State<Arc<TelemetryHub>>,
+    Query(query): Query<ProcessQuery>,
+) -> Json<Vec<ProcessInfo>> {
+    let snap = hub.snapshot().await;
+    let mut list = snap.processes.clone();
+
+    match query.sort.as_deref() {
+        Some("mem") | Some("memory") => {
+            list.sort_by_key(|p| std::cmp::Reverse(p.memory_rss_bytes));
+        }
+        Some("gpu") => {
+            list.sort_by(|a, b| {
+                b.gpu_percent
+                    .unwrap_or(-1.0)
+                    .total_cmp(&a.gpu_percent.unwrap_or(-1.0))
+                    .then_with(|| b.cpu_percent.total_cmp(&a.cpu_percent))
+            });
+        }
+        Some("cpu") => {
+            list.sort_by(|a, b| b.cpu_percent.total_cmp(&a.cpu_percent));
+        }
+        _ => {}
+    }
+
+    if let Some(limit) = query.limit {
+        list.truncate(limit);
+    }
+
+    Json(list)
 }
 
 async fn ws_handler(
