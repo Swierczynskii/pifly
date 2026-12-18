@@ -1,7 +1,7 @@
-use std::collections::HashMap;
-use std::fs;
+use std::collections::BTreeMap;
 use std::time::Instant;
 
+use crate::collectors::read_bounded_string;
 use crate::model::NetworkInterfaceStats;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -12,7 +12,7 @@ pub struct NetCounters {
 
 #[derive(Debug, Default)]
 pub struct NetworkCollector {
-    prev_counters: HashMap<String, NetCounters>,
+    prev_counters: BTreeMap<String, NetCounters>,
     prev_time: Option<Instant>,
 }
 
@@ -24,21 +24,21 @@ impl NetworkCollector {
             .map(|t| now.duration_since(t).as_secs_f64())
             .filter(|&s| s > 0.0);
 
-        let current = fs::read_to_string("/proc/net/dev")
+        let current = read_bounded_string("/proc/net/dev", 128 * 1024)
             .map(|s| parse_proc_net_dev(&s))
             .unwrap_or_default();
 
-        let mut names: Vec<&String> = current.keys().collect();
-        names.sort();
-
-        let mut result = Vec::with_capacity(names.len());
-        for name in names {
-            let curr = current[name];
+        let mut result = Vec::with_capacity(current.len());
+        for (name, &curr) in &current {
             let (rx_bps, tx_bps) = match (elapsed_secs, self.prev_counters.get(name)) {
-                (Some(dt), Some(prev)) => (
-                    curr.rx_bytes.saturating_sub(prev.rx_bytes) as f64 / dt,
-                    curr.tx_bytes.saturating_sub(prev.tx_bytes) as f64 / dt,
-                ),
+                (Some(dt), Some(prev)) => {
+                    let rx = curr.rx_bytes.saturating_sub(prev.rx_bytes) as f64 / dt;
+                    let tx = curr.tx_bytes.saturating_sub(prev.tx_bytes) as f64 / dt;
+                    (
+                        if rx.is_finite() { rx } else { 0.0 },
+                        if tx.is_finite() { tx } else { 0.0 },
+                    )
+                }
                 _ => (0.0, 0.0),
             };
             result.push(NetworkInterfaceStats {
@@ -56,8 +56,8 @@ impl NetworkCollector {
     }
 }
 
-pub fn parse_proc_net_dev(content: &str) -> HashMap<String, NetCounters> {
-    let mut out = HashMap::new();
+pub fn parse_proc_net_dev(content: &str) -> BTreeMap<String, NetCounters> {
+    let mut out = BTreeMap::new();
     for line in content.lines().skip(2) {
         let Some((iface_raw, rest)) = line.split_once(':') else {
             continue;
@@ -66,20 +66,14 @@ pub fn parse_proc_net_dev(content: &str) -> HashMap<String, NetCounters> {
         if iface.is_empty() || iface == "lo" {
             continue;
         }
-        let vals: Vec<u64> = rest
-            .split_whitespace()
-            .filter_map(|p| p.parse::<u64>().ok())
-            .collect();
-        if vals.len() < 9 {
+        let mut parts = rest.split_whitespace();
+        let Some(rx_bytes) = parts.next().and_then(|p| p.parse::<u64>().ok()) else {
             continue;
-        }
-        out.insert(
-            iface.to_string(),
-            NetCounters {
-                rx_bytes: vals[0],
-                tx_bytes: vals[8],
-            },
-        );
+        };
+        let Some(tx_bytes) = parts.nth(7).and_then(|p| p.parse::<u64>().ok()) else {
+            continue;
+        };
+        out.insert(iface.to_string(), NetCounters { rx_bytes, tx_bytes });
     }
     out
 }

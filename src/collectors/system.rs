@@ -1,55 +1,89 @@
-use std::fs;
-
-use crate::collectors::memory::parse_meminfo;
+use crate::collectors::memory::collect_memory;
+use crate::collectors::{read_bounded_string, read_trimmed_bounded};
 use crate::model::SystemInfo;
 
-pub fn collect_system_info() -> SystemInfo {
-    let hostname = read_trimmed("/proc/sys/kernel/hostname")
-        .or_else(|| read_trimmed("/etc/hostname"));
+#[derive(Debug, Clone)]
+pub struct StaticSystemInfo {
+    hostname: Option<String>,
+    os_name: Option<String>,
+    os_version: Option<String>,
+    kernel_version: Option<String>,
+    arch: String,
+    board_model: Option<String>,
+    cpu_model: Option<String>,
+    cpu_cores: usize,
+    total_memory_bytes: u64,
+    total_swap_bytes: u64,
+}
 
-    let (os_name, os_version) = fs::read_to_string("/etc/os-release")
-        .map(|s| parse_os_release(&s))
-        .unwrap_or((None, None));
+impl StaticSystemInfo {
+    pub fn collect() -> Self {
+        let hostname = read_trimmed_bounded("/proc/sys/kernel/hostname", 256)
+            .or_else(|| read_trimmed_bounded("/etc/hostname", 256));
 
-    let kernel_version = read_trimmed("/proc/sys/kernel/osrelease");
+        let (os_name, os_version) = read_bounded_string("/etc/os-release", 16 * 1024)
+            .map(|s| parse_os_release(&s))
+            .unwrap_or((None, None));
 
-    let board_model = read_trimmed("/proc/device-tree/model")
-        .or_else(|| read_trimmed("/sys/devices/virtual/dmi/id/product_name"));
+        let kernel_version = read_trimmed_bounded("/proc/sys/kernel/osrelease", 256);
 
-    let (cpu_model, cpu_cores) = fs::read_to_string("/proc/cpuinfo")
-        .map(|s| parse_cpuinfo(&s))
-        .unwrap_or((None, 0));
+        let board_model = read_trimmed_bounded("/proc/device-tree/model", 256)
+            .or_else(|| read_trimmed_bounded("/sys/devices/virtual/dmi/id/product_name", 256));
 
-    let mem = fs::read_to_string("/proc/meminfo")
-        .map(|s| parse_meminfo(&s))
-        .unwrap_or_default();
+        let (cpu_model, cpu_cores) = read_bounded_string("/proc/cpuinfo", 512 * 1024)
+            .map(|s| parse_cpuinfo(&s))
+            .unwrap_or((None, 0));
 
-    let uptime_seconds = collect_uptime_seconds();
+        let mem = collect_memory();
 
-    SystemInfo {
-        hostname,
-        os_name,
-        os_version,
-        kernel_version,
-        arch: std::env::consts::ARCH.to_string(),
-        board_model,
-        cpu_model,
-        cpu_cores,
-        total_memory_bytes: mem.total_bytes,
-        total_swap_bytes: mem.swap_total_bytes,
-        uptime_seconds,
+        Self {
+            hostname,
+            os_name,
+            os_version,
+            kernel_version,
+            arch: std::env::consts::ARCH.to_string(),
+            board_model,
+            cpu_model,
+            cpu_cores,
+            total_memory_bytes: mem.total_bytes,
+            total_swap_bytes: mem.swap_total_bytes,
+        }
+    }
+
+    pub fn to_system_info(&self, uptime_seconds: f64) -> SystemInfo {
+        SystemInfo {
+            hostname: self.hostname.clone(),
+            os_name: self.os_name.clone(),
+            os_version: self.os_version.clone(),
+            kernel_version: self.kernel_version.clone(),
+            arch: self.arch.clone(),
+            board_model: self.board_model.clone(),
+            cpu_model: self.cpu_model.clone(),
+            cpu_cores: self.cpu_cores,
+            total_memory_bytes: self.total_memory_bytes,
+            total_swap_bytes: self.total_swap_bytes,
+            uptime_seconds,
+        }
     }
 }
 
+pub fn collect_system_info() -> SystemInfo {
+    StaticSystemInfo::collect().to_system_info(collect_uptime_seconds())
+}
+
 pub fn collect_uptime_seconds() -> f64 {
-    fs::read_to_string("/proc/uptime")
-        .ok()
+    read_bounded_string("/proc/uptime", 128)
         .and_then(|s| parse_uptime(&s))
         .unwrap_or(0.0)
 }
 
 pub fn parse_uptime(content: &str) -> Option<f64> {
-    content.split_whitespace().next()?.parse::<f64>().ok()
+    content
+        .split_whitespace()
+        .next()?
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
 }
 
 pub fn parse_os_release(content: &str) -> (Option<String>, Option<String>) {
@@ -65,7 +99,11 @@ pub fn parse_os_release(content: &str) -> (Option<String>, Option<String>) {
         let Some((key, raw_val)) = line.split_once('=') else {
             continue;
         };
-        let val = raw_val.trim().trim_matches('"').trim_matches('\'').to_string();
+        let val = raw_val
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .to_string();
         if val.is_empty() {
             continue;
         }
@@ -110,16 +148,6 @@ pub fn parse_cpuinfo(content: &str) -> (Option<String>, usize) {
     (model_name.or(hardware).or(model), cores)
 }
 
-fn read_trimmed(path: &str) -> Option<String> {
-    let raw = fs::read_to_string(path).ok()?;
-    let trimmed = raw.trim_matches(|c: char| c.is_whitespace() || c == '\0');
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,5 +187,8 @@ Model           : Raspberry Pi 5 Model B Rev 1.0
     #[test]
     fn parses_uptime() {
         assert_eq!(parse_uptime("12345.67 45678.90\n"), Some(12345.67));
+        assert_eq!(parse_uptime("NaN 1.0\n"), None);
+        assert_eq!(parse_uptime("inf 1.0\n"), None);
+        assert_eq!(parse_uptime("-5.0 1.0\n"), None);
     }
 }

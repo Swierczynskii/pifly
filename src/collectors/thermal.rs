@@ -1,16 +1,20 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
-
+use crate::collectors::{
+    CmdError, is_safe_device_name, read_bounded_string, read_trimmed_bounded,
+    resolve_system_binary, run_command_bounded,
+};
 use crate::model::{StorageDevice, TemperatureReading};
 
 const SMARTCTL_CACHE_TTL: Duration = Duration::from_secs(30);
+const SMARTCTL_CANDIDATES: &[&str] = &["/usr/sbin/smartctl", "/sbin/smartctl", "/usr/bin/smartctl"];
+const SMARTCTL_TIMEOUT: Duration = Duration::from_secs(2);
+const SMARTCTL_MAX_BYTES: usize = 128 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct DiscoveredSensor {
     label: String,
     source: String,
@@ -20,6 +24,7 @@ struct DiscoveredSensor {
 #[derive(Debug)]
 pub struct ThermalCollector {
     enable_smartctl: bool,
+    smartctl_bin: Option<Option<&'static str>>,
     sensors: Option<Vec<DiscoveredSensor>>,
     block_hwmon_cache: HashMap<String, Option<PathBuf>>,
     smartctl_cache: HashMap<String, (Instant, Option<f32>)>,
@@ -29,6 +34,7 @@ impl ThermalCollector {
     pub fn new(enable_smartctl: bool) -> Self {
         Self {
             enable_smartctl,
+            smartctl_bin: None,
             sensors: None,
             block_hwmon_cache: HashMap::new(),
             smartctl_cache: HashMap::new(),
@@ -36,6 +42,12 @@ impl ThermalCollector {
     }
 
     pub fn collect_temperatures(&mut self) -> Vec<TemperatureReading> {
+        self.collect_temperatures_with_soc().0
+    }
+
+    /// Collect all temperature sensors and also return `thermal_zone0` (SoC temp)
+    /// when present so `GpuCollector` can reuse it without a duplicate sysfs read.
+    pub fn collect_temperatures_with_soc(&mut self) -> (Vec<TemperatureReading>, Option<f32>) {
         let sensors = self.sensors.get_or_insert_with(|| {
             let mut list = discover_thermal_zones(Path::new("/sys/class/thermal"));
             list.extend(discover_hwmon(Path::new("/sys/class/hwmon")));
@@ -44,10 +56,14 @@ impl ThermalCollector {
         });
 
         let mut readings = Vec::with_capacity(sensors.len());
+        let mut thermal_zone0_temp = None;
         for s in sensors.iter() {
-            if let Ok(raw) = fs::read_to_string(&s.path)
+            if let Some(raw) = read_bounded_string(&s.path, 64)
                 && let Some(celsius) = parse_millidegrees(&raw)
             {
+                if s.source == "thermal/thermal_zone0" {
+                    thermal_zone0_temp = Some(celsius);
+                }
                 readings.push(TemperatureReading {
                     label: s.label.clone(),
                     source: s.source.clone(),
@@ -55,7 +71,7 @@ impl ThermalCollector {
                 });
             }
         }
-        readings
+        (readings, thermal_zone0_temp)
     }
 
     /// Populate `temperature_celsius` on discovered storage devices using sysfs/hwmon
@@ -69,7 +85,7 @@ impl ThermalCollector {
                 .clone();
 
             if let Some(path) = hwmon_path
-                && let Ok(raw) = fs::read_to_string(path)
+                && let Some(raw) = read_bounded_string(path, 64)
                 && let Some(temp) = parse_millidegrees(&raw)
             {
                 dev.temperature_celsius = Some(temp);
@@ -81,6 +97,12 @@ impl ThermalCollector {
         }
     }
 
+    fn resolve_smartctl(&mut self) -> Option<&'static str> {
+        *self
+            .smartctl_bin
+            .get_or_insert_with(|| resolve_system_binary(SMARTCTL_CANDIDATES))
+    }
+
     fn read_smartctl_temp_cached(&mut self, device_name: &str) -> Option<f32> {
         let now = Instant::now();
         if let Some(&(checked_at, cached)) = self.smartctl_cache.get(device_name)
@@ -89,7 +111,16 @@ impl ThermalCollector {
             return cached;
         }
 
-        let temp = query_smartctl_temp(device_name);
+        let bin = self.resolve_smartctl()?;
+
+        let temp = match query_smartctl_temp(bin, device_name) {
+            Ok(temp) => temp,
+            Err(CmdError::NotFound) => {
+                self.smartctl_bin = Some(None);
+                None
+            }
+            Err(CmdError::Failed) => None,
+        };
         self.smartctl_cache
             .insert(device_name.to_string(), (now, temp));
         temp
@@ -115,11 +146,8 @@ fn discover_thermal_zones(base: &Path) -> Vec<DiscoveredSensor> {
         if !temp_path.exists() {
             continue;
         }
-        let label = fs::read_to_string(path.join("type"))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| name_str.to_string());
+        let label =
+            read_trimmed_bounded(path.join("type"), 128).unwrap_or_else(|| name_str.to_string());
 
         out.push(DiscoveredSensor {
             label,
@@ -139,10 +167,7 @@ fn discover_hwmon(base: &Path) -> Vec<DiscoveredSensor> {
 
     for entry in entries.flatten() {
         let hwmon_dir = entry.path();
-        let chip_name = fs::read_to_string(hwmon_dir.join("name"))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+        let chip_name = read_trimmed_bounded(hwmon_dir.join("name"), 128)
             .unwrap_or_else(|| entry.file_name().to_string_lossy().into_owned());
 
         let Ok(files) = fs::read_dir(&hwmon_dir) else {
@@ -160,10 +185,8 @@ fn discover_hwmon(base: &Path) -> Vec<DiscoveredSensor> {
                 continue;
             }
 
-            let sensor_label = fs::read_to_string(hwmon_dir.join(format!("{prefix}_label")))
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+            let sensor_label =
+                read_trimmed_bounded(hwmon_dir.join(format!("{prefix}_label")), 128);
 
             let label = match sensor_label {
                 Some(l) => format!("{chip_name}: {l}"),
@@ -182,6 +205,9 @@ fn discover_hwmon(base: &Path) -> Vec<DiscoveredSensor> {
 }
 
 fn find_block_hwmon_temp_path(device_name: &str) -> Option<PathBuf> {
+    if !is_safe_device_name(device_name) {
+        return None;
+    }
     let candidates = [
         PathBuf::from(format!("/sys/block/{device_name}/device/hwmon")),
         PathBuf::from(format!("/sys/block/{device_name}/device/device/hwmon")),
@@ -211,36 +237,96 @@ pub fn parse_millidegrees(raw: &str) -> Option<f32> {
     }
 }
 
-#[derive(Deserialize)]
-struct SmartctlJson {
-    temperature: Option<SmartctlTemp>,
-}
-
-#[derive(Deserialize)]
-struct SmartctlTemp {
-    current: Option<f32>,
-}
-
+/// Zero-dependency extractor for `smartctl -j` `"temperature": { "current": <num> }`.
 pub fn parse_smartctl_json(json: &str) -> Option<f32> {
-    let parsed: SmartctlJson = serde_json::from_str(json).ok()?;
-    parsed.temperature?.current
+    let mut rest = json;
+    while let Some(idx) = rest.find("\"temperature\"") {
+        rest = &rest[idx + "\"temperature\"".len()..];
+        let Some(after_colon) = rest.trim_start().strip_prefix(':') else {
+            continue;
+        };
+        let Some(after_brace) = after_colon.trim_start().strip_prefix('{') else {
+            continue;
+        };
+        let obj_end = find_matching_brace(after_brace)?;
+        if let Some(temp) = extract_json_number_field(&after_brace[..obj_end], "\"current\"") {
+            return Some(temp);
+        }
+        rest = &after_brace[obj_end..];
+    }
+    None
 }
 
-fn query_smartctl_temp(device_name: &str) -> Option<f32> {
-    if !device_name
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
-        return None;
+fn find_matching_brace(s: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut in_string = false;
+    let mut escape = false;
+    for (i, b) in s.bytes().enumerate() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
+    None
+}
 
-    let output = Command::new("smartctl")
-        .args(["-j", "-A", &format!("/dev/{device_name}")])
-        .output()
-        .ok()?;
+fn extract_json_number_field(obj: &str, key: &str) -> Option<f32> {
+    let mut rest = obj;
+    while let Some(idx) = rest.find(key) {
+        rest = &rest[idx + key.len()..];
+        let Some(after_colon) = rest.trim_start().strip_prefix(':') else {
+            continue;
+        };
+        let val_start = after_colon.trim_start();
+        let num_len = val_start
+            .bytes()
+            .take_while(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E'))
+            .count();
+        if num_len == 0 {
+            return None;
+        }
+        if let Some(&next) = val_start.as_bytes().get(num_len)
+            && !next.is_ascii_whitespace()
+            && next != b','
+            && next != b'}'
+        {
+            return None;
+        }
+        let temp = val_start[..num_len].parse::<f32>().ok()?;
+        return (temp.is_finite() && (-50.0..=200.0).contains(&temp)).then_some(temp);
+    }
+    None
+}
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_smartctl_json(&stdout)
+fn query_smartctl_temp(bin: &str, device_name: &str) -> Result<Option<f32>, CmdError> {
+    if !is_safe_device_name(device_name) {
+        return Ok(None);
+    }
+    let dev_path = format!("/dev/{device_name}");
+    let stdout = run_command_bounded(
+        bin,
+        &["-j", "-A", "-n", "standby", "--", &dev_path],
+        SMARTCTL_TIMEOUT,
+        SMARTCTL_MAX_BYTES,
+    )?;
+    Ok(parse_smartctl_json(&stdout))
 }
 
 #[cfg(test)]
@@ -263,6 +349,59 @@ mod tests {
             "temperature": { "current": 37 }
         }"#;
         assert_eq!(parse_smartctl_json(fixture), Some(37.0));
+
+        // Whitespace variations, decimal and negative temperatures.
+        assert_eq!(
+            parse_smartctl_json(
+                r#"{"temperature" : { "power_cycle_min" : 20, "current" : 41.5 }}"#
+            ),
+            Some(41.5)
+        );
+        assert_eq!(
+            parse_smartctl_json(r#"{"temperature":{"current":-5.5}}"#),
+            Some(-5.5)
+        );
+
+        // Out-of-range values rejected.
+        assert_eq!(
+            parse_smartctl_json(r#"{"temperature": {"current": 255}}"#),
+            None
+        );
+        assert_eq!(
+            parse_smartctl_json(r#"{"temperature": {"current": 999}}"#),
+            None
+        );
+        assert_eq!(
+            parse_smartctl_json(r#"{"temperature": {"current": -60}}"#),
+            None
+        );
+        assert_eq!(
+            parse_smartctl_json(r#"{"temperature": {"current": 1e99}}"#),
+            None
+        );
+
+        // Missing or malformed inputs rejected.
         assert_eq!(parse_smartctl_json(r#"{"device": {}}"#), None);
+        assert_eq!(
+            parse_smartctl_json(r#"{"temperature": {"current": null}}"#),
+            None
+        );
+        assert_eq!(
+            parse_smartctl_json(r#"{"temperature": {"current": "37"}}"#),
+            None
+        );
+        assert_eq!(
+            parse_smartctl_json(r#"{"temperature": {"current": 37abc}}"#),
+            None
+        );
+        assert_eq!(
+            parse_smartctl_json(r#"{"temperature": {"current": 37"#),
+            None
+        );
+        // Must not read `"current"` from a sibling object outside `"temperature"`.
+        assert_eq!(
+            parse_smartctl_json(r#"{"temperature": {"min": 20}, "other": {"current": 42}}"#),
+            None
+        );
     }
 }

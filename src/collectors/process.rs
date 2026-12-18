@@ -1,10 +1,14 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(unix)]
 use std::ffi::CStr;
 use std::fmt::Write as _;
 use std::fs;
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use crate::collectors::read_bounded_string;
 use crate::model::ProcessInfo;
 
 /// Target averaging window for per-process CPU% (matches `top`'s 3s default for
@@ -17,8 +21,12 @@ const INTERVAL_JITTER_MARGIN: Duration = Duration::from_millis(50);
 /// Fallback interval between `/proc/<pid>/fd` scans when kernel `v3d` `gpu_stats` is unavailable.
 const GPU_FD_FALLBACK_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Cap per-process `/proc/<pid>/fd` inspection to avoid stalling on huge `ulimit -n` processes.
+const MAX_INSPECTED_FDS_PER_PROC: usize = 4096;
+
 #[derive(Debug, Clone, Copy)]
 struct PrevProcSample {
+    starttime: u64,
     cpu_ticks: u64,
     gpu_ns: Option<u64>,
 }
@@ -166,12 +174,12 @@ impl ProcessCollector {
         scan_gpu_fds: bool,
         next_samples: &mut HashMap<u32, PrevProcSample>,
     ) {
-        let Some(proc_dir) = ProcDir::open() else {
+        let Some(mut proc_dir) = ProcDir::open() else {
             return;
         };
         let proc_fd = proc_dir.fd();
         let mut rel_path = [0u8; 32];
-        let mut stat_bytes = [0u8; 512];
+        let mut stat_bytes = [0u8; 1024];
 
         while let Some(name_bytes) = proc_dir.next_name() {
             let Some(pid) = parse_ascii_u32(name_bytes) else {
@@ -185,15 +193,15 @@ impl ProcessCollector {
             }
             rel_path[..name_len].copy_from_slice(name_bytes);
             rel_path[name_len..name_len + 6].copy_from_slice(b"/stat\0");
+            let Ok(rel_cpath) = CStr::from_bytes_with_nul(&rel_path[..name_len + 6]) else {
+                continue;
+            };
 
-            let n = read_small_file_at(proc_fd, &rel_path, &mut stat_bytes);
+            let n = read_small_file_at(proc_fd, rel_cpath, &mut stat_bytes);
             if n == 0 {
                 continue;
             }
-            let Ok(stat_str) = std::str::from_utf8(&stat_bytes[..n]) else {
-                continue;
-            };
-            let Some(parsed) = parse_proc_pid_stat(stat_str) else {
+            let Some(parsed) = parse_proc_pid_stat(&stat_bytes[..n]) else {
                 continue;
             };
 
@@ -204,20 +212,20 @@ impl ProcessCollector {
             };
 
             let (cpu_percent, gpu_percent) =
-                self.compute_percentages(now, pid, parsed.cpu_ticks, gpu_ns);
+                self.compute_percentages(now, pid, parsed.starttime, parsed.cpu_ticks, gpu_ns);
 
             next_samples.insert(
                 pid,
                 PrevProcSample {
+                    starttime: parsed.starttime,
                     cpu_ticks: parsed.cpu_ticks,
                     gpu_ns,
                 },
             );
 
             let mut name_buf = [0u8; 32];
-            let comm_bytes = parsed.comm.as_bytes();
-            let comm_len = comm_bytes.len().min(name_buf.len());
-            name_buf[..comm_len].copy_from_slice(&comm_bytes[..comm_len]);
+            let comm_len = parsed.comm.len().min(name_buf.len());
+            name_buf[..comm_len].copy_from_slice(&parsed.comm[..comm_len]);
 
             self.candidates.push(Candidate {
                 pid,
@@ -245,6 +253,7 @@ impl ProcessCollector {
         &self,
         now: Instant,
         pid: u32,
+        starttime: u64,
         cpu_ticks: u64,
         gpu_ns: Option<u64>,
     ) -> (f32, Option<f32>) {
@@ -253,20 +262,24 @@ impl ProcessCollector {
 
         for (prev_time, prev_map) in &self.history {
             if let Some(prev) = prev_map.get(&pid) {
+                if prev.starttime != starttime {
+                    continue;
+                }
                 let dt = now.duration_since(*prev_time);
                 let dt_secs = dt.as_secs_f64();
                 if dt_secs > 0.0 {
                     let tick_delta = cpu_ticks.saturating_sub(prev.cpu_ticks);
-                    cpu_percent =
+                    let pct =
                         ((tick_delta as f64 / self.clk_tck) / dt_secs * 100.0).max(0.0) as f32;
+                    cpu_percent = if pct.is_finite() { pct } else { 0.0 };
 
                     if let (Some(prev_gpu), Some(curr_gpu)) = (prev.gpu_ns, gpu_ns) {
                         let dt_ns = dt.as_nanos() as u64;
                         if dt_ns > 0 {
                             let delta_ns = curr_gpu.saturating_sub(prev_gpu);
-                            gpu_percent = Some(
-                                ((delta_ns as f64 / dt_ns as f64) * 100.0).clamp(0.0, 100.0) as f32,
-                            );
+                            let gpct = ((delta_ns as f64 / dt_ns as f64) * 100.0)
+                                .clamp(0.0, 100.0) as f32;
+                            gpu_percent = Some(if gpct.is_finite() { gpct } else { 0.0 });
                         }
                     }
                 }
@@ -279,21 +292,34 @@ impl ProcessCollector {
 }
 
 #[cfg(unix)]
-struct ProcDir(*mut libc::DIR);
+struct ProcDir {
+    dir: *mut libc::DIR,
+    fd: libc::c_int,
+}
 
 #[cfg(unix)]
 impl ProcDir {
     fn open() -> Option<Self> {
         let ptr = unsafe { libc::opendir(c"/proc".as_ptr()) };
-        if ptr.is_null() { None } else { Some(Self(ptr)) }
+        if ptr.is_null() {
+            return None;
+        }
+        let fd = unsafe { libc::dirfd(ptr) };
+        if fd < 0 {
+            unsafe {
+                libc::closedir(ptr);
+            }
+            return None;
+        }
+        Some(Self { dir: ptr, fd })
     }
 
     fn fd(&self) -> libc::c_int {
-        unsafe { libc::dirfd(self.0) }
+        self.fd
     }
 
-    fn next_name(&self) -> Option<&[u8]> {
-        let entry = unsafe { libc::readdir(self.0) };
+    fn next_name(&mut self) -> Option<&[u8]> {
+        let entry = unsafe { libc::readdir(self.dir) };
         if entry.is_null() {
             return None;
         }
@@ -306,28 +332,44 @@ impl ProcDir {
 impl Drop for ProcDir {
     fn drop(&mut self) {
         unsafe {
-            libc::closedir(self.0);
+            libc::closedir(self.dir);
         }
     }
 }
 
 #[cfg(unix)]
-fn read_small_file_at(dirfd: libc::c_int, rel_cpath: &[u8], buf: &mut [u8]) -> usize {
+fn read_small_file_at(dirfd: libc::c_int, rel_cpath: &CStr, buf: &mut [u8]) -> usize {
     let fd = unsafe {
         libc::openat(
             dirfd,
-            rel_cpath.as_ptr().cast::<libc::c_char>(),
-            libc::O_RDONLY | libc::O_CLOEXEC,
+            rel_cpath.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
         )
     };
     if fd < 0 {
         return 0;
     }
-    let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
-    unsafe {
-        libc::close(fd);
+    let owned_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut total = 0usize;
+    while total < buf.len() {
+        let n = unsafe {
+            libc::read(
+                owned_fd.as_raw_fd(),
+                buf[total..].as_mut_ptr().cast::<libc::c_void>(),
+                buf.len() - total,
+            )
+        };
+        if n > 0 {
+            total += n as usize;
+        } else if n == 0 {
+            break;
+        } else if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        } else {
+            break;
+        }
     }
-    if n > 0 { n as usize } else { 0 }
+    total
 }
 
 fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
@@ -346,38 +388,44 @@ fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ParsedProcStat<'a> {
-    pub comm: &'a str,
+    pub comm: &'a [u8],
     pub state: &'a str,
     pub cpu_ticks: u64,
     pub threads: u32,
+    pub starttime: u64,
     pub rss_pages: u64,
 }
 
-/// Zero-allocation parser for `/proc/[pid]/stat`, handling spaces and parentheses in `comm`.
-pub fn parse_proc_pid_stat(content: &str) -> Option<ParsedProcStat<'_>> {
-    let open = content.find('(')?;
-    let close = content.rfind(')')?;
+/// Zero-allocation parser for `/proc/[pid]/stat`, handling spaces, parentheses,
+/// and arbitrary non-UTF-8 bytes in `comm`.
+pub fn parse_proc_pid_stat(stat_bytes: &[u8]) -> Option<ParsedProcStat<'_>> {
+    let open = stat_bytes.iter().position(|&b| b == b'(')?;
+    let close = stat_bytes.iter().rposition(|&b| b == b')')?;
     if close <= open {
         return None;
     }
 
-    let comm = &content[open + 1..close];
-    let rest = content[close + 1..].trim_start();
+    let comm = &stat_bytes[open + 1..close];
+    let rest = std::str::from_utf8(&stat_bytes[close + 1..])
+        .ok()?
+        .trim_start();
     let mut fields = rest.split_whitespace();
 
     // Fields after `(comm)`:
-    // 0: state, 11: utime, 12: stime, 17: num_threads, 21: rss
+    // 0: state, 11: utime, 12: stime, 17: num_threads, 19: starttime, 21: rss
     let state = fields.next()?;
     let utime = fields.nth(10)?.parse::<u64>().ok()?;
     let stime = fields.next()?.parse::<u64>().ok()?;
     let threads = fields.nth(4)?.parse::<u32>().unwrap_or(1);
-    let rss_pages = fields.nth(3)?.parse::<i64>().ok().map(|v| v.max(0) as u64)?;
+    let starttime = fields.nth(1)?.parse::<u64>().ok()?;
+    let rss_pages = fields.nth(1)?.parse::<i64>().ok().map(|v| v.max(0) as u64)?;
 
     Some(ParsedProcStat {
         comm,
         state,
         cpu_ticks: utime.saturating_add(stime),
         threads,
+        starttime,
         rss_pages,
     })
 }
@@ -392,19 +440,23 @@ fn read_proc_gpu_ns(pid: u32, fd_path_buf: &mut String) -> Option<u64> {
     let mut seen_clients = HashSet::new();
     let mut total_gpu_ns: Option<u64> = None;
 
-    for entry in entries.flatten() {
+    for entry in entries.flatten().take(MAX_INSPECTED_FDS_PER_PROC) {
+        let fname = entry.file_name();
+        let Some(fd_name) = fname.to_str() else {
+            continue;
+        };
+        if fd_name.is_empty() || !fd_name.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
         let Ok(target) = fs::read_link(entry.path()) else {
             continue;
         };
         if !target.starts_with("/dev/dri") {
             continue;
         }
-        let Some(fd_name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
         fd_path_buf.clear();
         let _ = write!(fd_path_buf, "/proc/{pid}/fdinfo/{fd_name}");
-        let Ok(content) = fs::read_to_string(&*fd_path_buf) else {
+        let Some(content) = read_bounded_string(&*fd_path_buf, 16 * 1024) else {
             continue;
         };
         if let Some((client_id, engine_ns)) = parse_drm_fdinfo(&content) {
@@ -487,13 +539,58 @@ mod tests {
 
     #[test]
     fn parses_proc_stat_with_spaces_and_parens_in_name() {
-        let fixture = "1234 (my (weird) proc) S 1 1234 1234 0 -1 4194304 100 0 0 0 250 50 0 0 20 0 4 0 1000 50000000 1024 18446744073709551615\n";
+        let fixture = b"1234 (my (weird) proc) S 1 1234 1234 0 -1 4194304 100 0 0 0 250 50 0 0 20 0 4 0 1000 50000000 1024 18446744073709551615\n";
         let parsed = parse_proc_pid_stat(fixture).expect("should parse stat");
-        assert_eq!(parsed.comm, "my (weird) proc");
+        assert_eq!(parsed.comm, b"my (weird) proc");
         assert_eq!(parsed.state, "S");
         assert_eq!(parsed.cpu_ticks, 300);
         assert_eq!(parsed.threads, 4);
+        assert_eq!(parsed.starttime, 1000);
         assert_eq!(parsed.rss_pages, 1024);
+    }
+
+    #[test]
+    fn parses_proc_stat_with_non_utf8_comm() {
+        let fixture = b"5678 (evil\xff\xfeproc) R 1 5678 5678 0 -1 4194304 0 0 0 0 120 30 0 0 20 0 2 0 98765 4096000 512 18446744073709551615\n";
+        let parsed = parse_proc_pid_stat(fixture).expect("non-UTF-8 comm must still parse");
+        assert_eq!(parsed.comm, b"evil\xff\xfeproc");
+        assert_eq!(parsed.state, "R");
+        assert_eq!(parsed.cpu_ticks, 150);
+        assert_eq!(parsed.threads, 2);
+        assert_eq!(parsed.starttime, 98765);
+        assert_eq!(parsed.rss_pages, 512);
+    }
+
+    #[test]
+    fn pid_reuse_resets_cpu_and_gpu_percentages() {
+        let mut collector = ProcessCollector::new(10, Duration::from_secs(1));
+        collector.clk_tck = 100.0;
+
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+
+        let mut prev_map = HashMap::new();
+        prev_map.insert(
+            42,
+            PrevProcSample {
+                starttime: 1000,
+                cpu_ticks: 100,
+                gpu_ns: Some(100_000_000),
+            },
+        );
+        collector.history.push_back((t0, prev_map));
+
+        // Same PID and same starttime: normal delta calculation.
+        let (cpu_same, gpu_same) =
+            collector.compute_percentages(t1, 42, 1000, 150, Some(600_000_000));
+        assert!((cpu_same - 50.0).abs() < 0.01);
+        assert!((gpu_same.unwrap() - 50.0).abs() < 0.01);
+
+        // Same PID but new starttime (PID reused): must not subtract old process ticks.
+        let (cpu_reused, gpu_reused) =
+            collector.compute_percentages(t1, 42, 2000, 500, Some(900_000_000));
+        assert_eq!(cpu_reused, 0.0);
+        assert_eq!(gpu_reused, Some(0.0));
     }
 
     #[test]

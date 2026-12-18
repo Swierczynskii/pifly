@@ -1,6 +1,10 @@
-use std::fs;
-
+use crate::collectors::read_bounded_string;
 use crate::model::{CpuBreakdown, CpuMetrics};
+
+const CPU_FREQ_PATHS: &[&str] = &[
+    "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq",
+    "/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq",
+];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CpuTimes {
@@ -68,11 +72,12 @@ impl CpuTimes {
 pub struct CpuCollector {
     prev_total: Option<CpuTimes>,
     prev_cores: Vec<CpuTimes>,
+    freq_path: Option<Option<&'static str>>,
 }
 
 impl CpuCollector {
     pub fn collect(&mut self) -> CpuMetrics {
-        let (total_times, core_times) = fs::read_to_string("/proc/stat")
+        let (total_times, core_times) = read_bounded_string("/proc/stat", 256 * 1024)
             .map(|s| parse_proc_stat(&s))
             .unwrap_or_default();
 
@@ -102,12 +107,11 @@ impl CpuCollector {
         };
         self.prev_cores = core_times;
 
-        let (load_avg_1m, load_avg_5m, load_avg_15m) = fs::read_to_string("/proc/loadavg")
-            .ok()
+        let (load_avg_1m, load_avg_5m, load_avg_15m) = read_bounded_string("/proc/loadavg", 256)
             .and_then(|s| parse_loadavg(&s))
             .unwrap_or((0.0, 0.0, 0.0));
 
-        let frequency_mhz = read_cpu_freq_mhz();
+        let frequency_mhz = self.read_cpu_freq_mhz();
 
         CpuMetrics {
             total_usage_percent,
@@ -119,6 +123,34 @@ impl CpuCollector {
             frequency_mhz,
             throttled_flags: None,
         }
+    }
+
+    fn read_cpu_freq_mhz(&mut self) -> Option<f64> {
+        let raw = match self.freq_path {
+            Some(Some(path)) => read_bounded_string(path, 64)?,
+            Some(None) => return None,
+            None => {
+                let mut found = None;
+                for &path in CPU_FREQ_PATHS {
+                    if let Some(content) = read_bounded_string(path, 64) {
+                        found = Some((path, content));
+                        break;
+                    }
+                }
+                match found {
+                    Some((path, content)) => {
+                        self.freq_path = Some(Some(path));
+                        content
+                    }
+                    None => {
+                        self.freq_path = Some(None);
+                        return None;
+                    }
+                }
+            }
+        };
+        let khz: u64 = raw.trim().parse().ok()?;
+        Some(khz as f64 / 1000.0)
     }
 }
 
@@ -145,37 +177,45 @@ pub fn parse_proc_stat(content: &str) -> (Option<CpuTimes>, Vec<CpuTimes>) {
     (total, cores)
 }
 
-fn parse_cpu_line<'a>(parts: impl Iterator<Item = &'a str>) -> Option<CpuTimes> {
-    let vals: Vec<u64> = parts.filter_map(|p| p.parse::<u64>().ok()).collect();
-    if vals.len() < 4 {
-        return None;
-    }
+fn parse_cpu_line<'a>(mut parts: impl Iterator<Item = &'a str>) -> Option<CpuTimes> {
+    let user = parts.next()?.parse::<u64>().ok()?;
+    let nice = parts.next()?.parse::<u64>().ok()?;
+    let system = parts.next()?.parse::<u64>().ok()?;
+    let idle = parts.next()?.parse::<u64>().ok()?;
+    let iowait = parts.next().and_then(|p| p.parse::<u64>().ok()).unwrap_or(0);
+    let irq = parts.next().and_then(|p| p.parse::<u64>().ok()).unwrap_or(0);
+    let softirq = parts.next().and_then(|p| p.parse::<u64>().ok()).unwrap_or(0);
+    let steal = parts.next().and_then(|p| p.parse::<u64>().ok()).unwrap_or(0);
     Some(CpuTimes {
-        user: vals[0],
-        nice: vals[1],
-        system: vals[2],
-        idle: vals[3],
-        iowait: vals.get(4).copied().unwrap_or(0),
-        irq: vals.get(5).copied().unwrap_or(0),
-        softirq: vals.get(6).copied().unwrap_or(0),
-        steal: vals.get(7).copied().unwrap_or(0),
+        user,
+        nice,
+        system,
+        idle,
+        iowait,
+        irq,
+        softirq,
+        steal,
     })
 }
 
 pub fn parse_loadavg(content: &str) -> Option<(f64, f64, f64)> {
     let mut parts = content.split_whitespace();
-    let one = parts.next()?.parse::<f64>().ok()?;
-    let five = parts.next()?.parse::<f64>().ok()?;
-    let fifteen = parts.next()?.parse::<f64>().ok()?;
+    let one = parts
+        .next()?
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)?;
+    let five = parts
+        .next()?
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)?;
+    let fifteen = parts
+        .next()?
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)?;
     Some((one, five, fifteen))
-}
-
-fn read_cpu_freq_mhz() -> Option<f64> {
-    let raw = fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq")
-        .or_else(|_| fs::read_to_string("/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq"))
-        .ok()?;
-    let khz: f64 = raw.trim().parse().ok()?;
-    Some(khz / 1000.0)
 }
 
 #[cfg(test)]
@@ -222,5 +262,8 @@ cpu1 50 0 100 450 0 0 0 0 0 0
             parse_loadavg("0.42 0.35 0.28 1/234 5678\n"),
             Some((0.42, 0.35, 0.28))
         );
+        assert_eq!(parse_loadavg("NaN 0.35 0.28\n"), None);
+        assert_eq!(parse_loadavg("0.42 inf 0.28\n"), None);
+        assert_eq!(parse_loadavg("-0.1 0.35 0.28\n"), None);
     }
 }

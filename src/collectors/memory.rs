@@ -1,9 +1,8 @@
-use std::fs;
-
+use crate::collectors::read_bounded_string;
 use crate::model::MemoryMetrics;
 
 pub fn collect_memory() -> MemoryMetrics {
-    fs::read_to_string("/proc/meminfo")
+    read_bounded_string("/proc/meminfo", 64 * 1024)
         .map(|s| parse_meminfo(&s))
         .unwrap_or_default()
 }

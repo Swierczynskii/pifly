@@ -1,19 +1,23 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
-use crate::collectors::thermal::parse_millidegrees;
+use crate::collectors::{
+    CmdError, read_bounded_string, resolve_system_binary, run_command_bounded,
+};
 use crate::model::{GpuEngineUsage, GpuMetrics};
 
 /// Minimum interval between `vcgencmd` subprocess invocations (`fork+exec` is
 /// the single most expensive part of 1-second polling on Raspberry Pi).
 const VCGENCMD_POLL_INTERVAL: Duration = Duration::from_secs(10);
+const VCGENCMD_CANDIDATES: &[&str] = &["/usr/bin/vcgencmd", "/opt/vc/bin/vcgencmd"];
+const VCGENCMD_TIMEOUT: Duration = Duration::from_secs(1);
+const VCGENCMD_MAX_BYTES: usize = 4 * 1024;
 
 #[derive(Debug, Default)]
 pub struct GpuCollector {
-    prev_v3d_runtimes_ns: HashMap<String, u64>,
+    prev_v3d_runtimes_ns: BTreeMap<String, u64>,
     prev_v3d_time: Option<Instant>,
     v3d_stats_path: Option<PathBuf>,
     probed_drm: bool,
@@ -21,11 +25,12 @@ pub struct GpuCollector {
     /// Static GPU memory split (`vcgencmd get_mem gpu`), probed once.
     probed_gpu_mem: bool,
     cached_gpu_mem: Option<u64>,
-    /// Cached `vcgencmd` clock & throttle readings (refreshed every 5s).
+    /// Cached `vcgencmd` clock, throttle & fallback temperature readings (refreshed every 10s).
     last_vcgencmd_poll: Option<Instant>,
     cached_clock_mhz: Option<f64>,
     cached_throttled: Option<u32>,
-    has_vcgencmd: Option<bool>,
+    cached_vcgencmd_temp: Option<f32>,
+    vcgencmd_bin: Option<Option<&'static str>>,
 }
 
 impl GpuCollector {
@@ -39,7 +44,10 @@ impl GpuCollector {
     }
 
     /// Collect GPU metrics and optional Raspberry Pi `vcgencmd get_throttled` bitmask.
-    pub fn collect(&mut self) -> (Option<GpuMetrics>, Option<u32>) {
+    ///
+    /// Accepts `sysfs_soc_temp` from `ThermalCollector` (`thermal_zone0`) to avoid
+    /// reading `/sys/class/thermal/thermal_zone0/temp` twice per tick.
+    pub fn collect(&mut self, sysfs_soc_temp: Option<f32>) -> (Option<GpuMetrics>, Option<u32>) {
         if !self.probed_drm {
             self.probed_drm = true;
             let (stats_path, model) = discover_v3d_drm(Path::new("/sys/class/drm"));
@@ -55,8 +63,9 @@ impl GpuCollector {
             }
         }
 
-        // Refresh slow `vcgencmd` subprocess calls at most every 5 seconds.
-        let should_poll_vcgencmd = self.has_vcgencmd != Some(false)
+        // Refresh slow `vcgencmd` subprocess calls at most every 10 seconds.
+        let has_vcgencmd = self.resolve_vcgencmd().is_some();
+        let should_poll_vcgencmd = has_vcgencmd
             && self
                 .last_vcgencmd_poll
                 .is_none_or(|t| t.elapsed() >= VCGENCMD_POLL_INTERVAL);
@@ -70,18 +79,15 @@ impl GpuCollector {
             self.cached_throttled = self
                 .run_vcgencmd_checked(&["get_throttled"])
                 .and_then(|s| parse_vcgencmd_throttled(&s));
+            // Only fall back to `vcgencmd measure_temp` when `thermal_zone0` is absent.
+            if sysfs_soc_temp.is_none() {
+                self.cached_vcgencmd_temp = self
+                    .run_vcgencmd_checked(&["measure_temp"])
+                    .and_then(|s| parse_vcgencmd_temp(&s));
+            }
         }
 
-        // Read SoC/GPU temperature directly from sysfs (zero subprocess overhead);
-        // only fall back to `vcgencmd measure_temp` if thermal_zone0 is absent.
-        let gpu_temp = read_soc_thermal_zone_temp().or_else(|| {
-            if should_poll_vcgencmd {
-                self.run_vcgencmd_checked(&["measure_temp"])
-                    .and_then(|s| parse_vcgencmd_temp(&s))
-            } else {
-                None
-            }
-        });
+        let gpu_temp = sysfs_soc_temp.or(self.cached_vcgencmd_temp);
 
         let engines = self.collect_v3d_engines();
         let utilization_percent = engines
@@ -114,23 +120,28 @@ impl GpuCollector {
         (gpu, self.cached_throttled)
     }
 
+    fn resolve_vcgencmd(&mut self) -> Option<&'static str> {
+        *self
+            .vcgencmd_bin
+            .get_or_insert_with(|| resolve_system_binary(VCGENCMD_CANDIDATES))
+    }
+
     fn run_vcgencmd_checked(&mut self, args: &[&str]) -> Option<String> {
-        if self.has_vcgencmd == Some(false) {
-            return None;
-        }
-        match Command::new("vcgencmd").args(args).output() {
-            Ok(output) => {
-                self.has_vcgencmd = Some(true);
-                if !output.status.success() {
-                    return None;
+        let bin = self.resolve_vcgencmd()?;
+        match run_command_bounded(bin, args, VCGENCMD_TIMEOUT, VCGENCMD_MAX_BYTES) {
+            Ok(stdout) => {
+                let text = stdout.trim();
+                if text.is_empty() {
+                    None
+                } else {
+                    Some(text.to_string())
                 }
-                let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if text.is_empty() { None } else { Some(text) }
             }
-            Err(_) => {
-                self.has_vcgencmd = Some(false);
+            Err(CmdError::NotFound) => {
+                self.vcgencmd_bin = Some(None);
                 None
             }
+            Err(CmdError::Failed) => None,
         }
     }
 
@@ -138,7 +149,7 @@ impl GpuCollector {
         let Some(path) = &self.v3d_stats_path else {
             return Vec::new();
         };
-        let Ok(raw) = fs::read_to_string(path) else {
+        let Some(raw) = read_bounded_string(path, 64 * 1024) else {
             return Vec::new();
         };
         let now = Instant::now();
@@ -148,12 +159,8 @@ impl GpuCollector {
             .map(|t| now.duration_since(t).as_nanos() as u64)
             .filter(|&ns| ns > 0);
 
-        let mut names: Vec<&String> = current.keys().collect();
-        names.sort();
-
-        let mut engines = Vec::with_capacity(names.len());
-        for name in names {
-            let curr_ns = current[name];
+        let mut engines = Vec::with_capacity(current.len());
+        for (name, &curr_ns) in &current {
             let pct = match (elapsed_ns, self.prev_v3d_runtimes_ns.get(name)) {
                 (Some(dt_ns), Some(&prev_ns)) => {
                     let delta = curr_ns.saturating_sub(prev_ns);
@@ -173,26 +180,26 @@ impl GpuCollector {
     }
 }
 
-fn read_soc_thermal_zone_temp() -> Option<f32> {
-    let raw = fs::read_to_string("/sys/class/thermal/thermal_zone0/temp").ok()?;
-    parse_millidegrees(&raw)
-}
-
 fn discover_v3d_drm(drm_base: &Path) -> (Option<PathBuf>, Option<String>) {
     let Ok(entries) = fs::read_dir(drm_base) else {
         return (None, None);
     };
 
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if !name_str.starts_with("card") || name_str.contains('-') {
-            continue;
-        }
-        let card_path = entry.path();
-        let uevent = fs::read_to_string(card_path.join("device/uevent")).unwrap_or_default();
+    let mut cards: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name_str = name.to_str()?;
+            if !name_str.starts_with("card") || name_str.contains('-') {
+                return None;
+            }
+            Some((name_str.to_string(), entry.path()))
+        })
+        .collect();
+    cards.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (_, card_path) in cards {
+        let uevent = read_bounded_string(card_path.join("device/uevent"), 4096).unwrap_or_default();
         let driver = uevent
             .lines()
             .find_map(|l| l.strip_prefix("DRIVER="))
@@ -229,15 +236,19 @@ fn discover_v3d_drm(drm_base: &Path) -> (Option<PathBuf>, Option<String>) {
 /// Parses `temp=48.2'C` -> `48.2`.
 pub fn parse_vcgencmd_temp(raw: &str) -> Option<f32> {
     let rest = raw.trim().strip_prefix("temp=")?;
-    let num = rest.trim_end_matches("'C").trim_end_matches('C');
-    num.parse::<f32>().ok()
+    let num = rest
+        .strip_suffix("'C")
+        .or_else(|| rest.strip_suffix('C'))
+        .unwrap_or(rest);
+    let temp = num.parse::<f32>().ok()?;
+    (temp.is_finite() && (-50.0..=200.0).contains(&temp)).then_some(temp)
 }
 
 /// Parses `frequency(46)=500000000` -> `500.0` (MHz).
 pub fn parse_vcgencmd_clock_mhz(raw: &str) -> Option<f64> {
     let (_, hz_str) = raw.trim().split_once('=')?;
-    let hz: f64 = hz_str.trim().parse().ok()?;
-    Some(hz / 1_000_000.0)
+    let hz: u64 = hz_str.trim().parse().ok()?;
+    Some(hz as f64 / 1_000_000.0)
 }
 
 /// Parses `gpu=76M` -> `79_691_776` bytes.
@@ -258,7 +269,11 @@ pub fn parse_vcgencmd_mem_bytes(raw: &str) -> Option<u64> {
 /// Parses `throttled=0x50000` -> `0x50000`.
 pub fn parse_vcgencmd_throttled(raw: &str) -> Option<u32> {
     let (_, val) = raw.trim().split_once('=')?;
-    let hex = val.trim().strip_prefix("0x").unwrap_or(val.trim());
+    let val = val.trim();
+    let hex = val
+        .strip_prefix("0x")
+        .or_else(|| val.strip_prefix("0X"))
+        .unwrap_or(val);
     u32::from_str_radix(hex, 16).ok()
 }
 
@@ -269,15 +284,20 @@ pub fn parse_vcgencmd_throttled(raw: &str) -> Option<u32> {
 /// render          1234567890      100             90000000
 /// ```
 /// Returns a map of queue/engine name -> cumulative runtime in nanoseconds.
-pub fn parse_v3d_gpu_stats(content: &str) -> HashMap<String, u64> {
-    let mut out = HashMap::new();
+pub fn parse_v3d_gpu_stats(content: &str) -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
     for line in content.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 4 || parts[0].eq_ignore_ascii_case("queue") {
+        let mut parts = line.split_whitespace();
+        let Some(queue) = parts.next() else {
+            continue;
+        };
+        if queue.eq_ignore_ascii_case("queue") {
             continue;
         }
-        if let Ok(runtime_ns) = parts[3].parse::<u64>() {
-            out.insert(parts[0].to_string(), runtime_ns);
+        if let Some(runtime_str) = parts.nth(2)
+            && let Ok(runtime_ns) = runtime_str.parse::<u64>()
+        {
+            out.insert(queue.to_string(), runtime_ns);
         }
     }
     out
@@ -290,10 +310,21 @@ mod tests {
     #[test]
     fn parses_vcgencmd_outputs() {
         assert_eq!(parse_vcgencmd_temp("temp=48.2'C"), Some(48.2));
-        assert_eq!(parse_vcgencmd_clock_mhz("frequency(46)=500000000"), Some(500.0));
+        assert_eq!(parse_vcgencmd_temp("temp=48.2C"), Some(48.2));
+        assert_eq!(parse_vcgencmd_temp("temp=NaN'C"), None);
+        assert_eq!(parse_vcgencmd_temp("temp=inf'C"), None);
+        assert_eq!(parse_vcgencmd_temp("temp=250.0'C"), None);
+        assert_eq!(parse_vcgencmd_temp("temp=48.2'CC"), None);
+        assert_eq!(
+            parse_vcgencmd_clock_mhz("frequency(46)=500000000"),
+            Some(500.0)
+        );
+        assert_eq!(parse_vcgencmd_clock_mhz("frequency(46)=-100"), None);
+        assert_eq!(parse_vcgencmd_clock_mhz("frequency(46)=NaN"), None);
         assert_eq!(parse_vcgencmd_mem_bytes("gpu=76M"), Some(76 * 1024 * 1024));
         assert_eq!(parse_vcgencmd_mem_bytes("gpu=0M"), None);
         assert_eq!(parse_vcgencmd_throttled("throttled=0x50005"), Some(0x50005));
+        assert_eq!(parse_vcgencmd_throttled("throttled=0X50005"), Some(0x50005));
     }
 
     #[test]
