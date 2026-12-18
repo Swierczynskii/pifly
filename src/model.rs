@@ -42,7 +42,6 @@ pub struct TelemetrySnapshot {
 pub struct CpuMetrics {
     pub total_usage_percent: f32,
     pub per_core_usage_percent: Vec<f32>,
-    #[serde(default)]
     pub breakdown: CpuBreakdown,
     pub load_avg_1m: f64,
     pub load_avg_5m: f64,
