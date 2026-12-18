@@ -11,19 +11,26 @@ set -euo pipefail
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/rpi-monitor"
 CONFIG_FILE="${CONFIG_DIR}/tui.env"
 
-ENV_RPI_USER="${RPI_USER:-}"
-ENV_RPI_HOST="${RPI_HOST:-}"
-ENV_RPI_PORT="${RPI_PORT:-}"
-ENV_RPI_LOCAL_PORT="${RPI_LOCAL_PORT:-}"
-ENV_RPI_URL="${RPI_URL:-}"
-
-RPI_USER=""
-RPI_HOST=""
-RPI_PORT="9100"
-RPI_LOCAL_PORT=""
-RPI_URL=""
+RPI_USER="${RPI_USER:-}"
+RPI_HOST="${RPI_HOST:-}"
+RPI_PORT="${RPI_PORT:-}"
+RPI_LOCAL_PORT="${RPI_LOCAL_PORT:-}"
+RPI_URL="${RPI_URL:-}"
 ONCE=0
 RESET_CONFIG=0
+
+die() {
+  echo "Error: $*" >&2
+  exit 1
+}
+
+need_arg() {
+  [[ $# -ge 2 ]] || die "$1 requires an argument"
+}
+
+have() {
+  command -v "$1" >/dev/null 2>&1
+}
 
 usage() {
   cat <<'EOF'
@@ -36,7 +43,8 @@ Connection options (priority: CLI flags > env vars > saved config):
   -u, --user <USER>         SSH username on the Raspberry Pi (env: RPI_USER)
   -H, --host <HOST>         SSH hostname or IP of the Raspberry Pi (env: RPI_HOST)
   -p, --port <PORT>         Remote rpi-monitor port [default: 9100] (env: RPI_PORT)
-      --local-port <PORT>   Local port for the temporary SSH tunnel [default: auto]
+      --local-port <PORT>   Local TCP port for the SSH tunnel
+                            [default: private Unix domain socket]
                             (env: RPI_LOCAL_PORT)
       --url <URL>           Connect directly to an HTTP(S) base URL without SSH
                             (e.g. http://<host>:9100 or https://<host>/monitor)
@@ -48,8 +56,8 @@ Connection options (priority: CLI flags > env vars > saved config):
 Interactive fallback & saved config:
   If neither --url nor both --user and --host (via CLI, env, or saved config)
   are set, the script prompts interactively for SSH user and host and saves
-  them to ${XDG_CONFIG_HOME:-~/.config}/rpi-monitor/tui.env (mode 600) for
-  future runs.
+  them as plain KEY=VALUE lines to ${XDG_CONFIG_HOME:-~/.config}/rpi-monitor/tui.env
+  (mode 600) for future runs.
 
 Requirements:
   Local machine:
@@ -68,67 +76,79 @@ Examples:
 EOF
 }
 
-CLI_USER=""
-CLI_HOST=""
-CLI_PORT=""
-CLI_LOCAL_PORT=""
-CLI_URL=""
-
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    -u|--user)
-      [[ $# -ge 2 ]] || { echo "Error: $1 requires an argument" >&2; exit 1; }
-      CLI_USER="$2"; shift 2 ;;
-    -H|--host)
-      [[ $# -ge 2 ]] || { echo "Error: $1 requires an argument" >&2; exit 1; }
-      CLI_HOST="$2"; shift 2 ;;
-    -p|--port)
-      [[ $# -ge 2 ]] || { echo "Error: $1 requires an argument" >&2; exit 1; }
-      CLI_PORT="$2"; shift 2 ;;
-    --local-port)
-      [[ $# -ge 2 ]] || { echo "Error: $1 requires an argument" >&2; exit 1; }
-      CLI_LOCAL_PORT="$2"; shift 2 ;;
-    --url)
-      [[ $# -ge 2 ]] || { echo "Error: $1 requires an argument" >&2; exit 1; }
-      CLI_URL="$2"; shift 2 ;;
-    --once)
-      ONCE=1; shift ;;
-    --reset-config)
-      RESET_CONFIG=1; shift ;;
-    -h|--help)
-      usage; exit 0 ;;
-    *)
-      echo "Unknown option: $1" >&2
-      echo "Run with --help for usage." >&2
-      exit 1 ;;
+    -u|--user)      need_arg "$@"; RPI_USER="$2"; shift 2 ;;
+    -H|--host)      need_arg "$@"; RPI_HOST="$2"; shift 2 ;;
+    -p|--port)      need_arg "$@"; RPI_PORT="$2"; shift 2 ;;
+    --local-port)   need_arg "$@"; RPI_LOCAL_PORT="$2"; shift 2 ;;
+    --url)          need_arg "$@"; RPI_URL="$2"; shift 2 ;;
+    --once)         ONCE=1; shift ;;
+    --reset-config) RESET_CONFIG=1; shift ;;
+    -h|--help)      usage; exit 0 ;;
+    *)              die "unknown option: $1 (run with --help for usage)" ;;
   esac
 done
 
+load_config() {
+  [[ ! -L "$CONFIG_DIR" ]] || die "refusing symlink config directory: ${CONFIG_DIR}"
+  [[ ! -L "$CONFIG_FILE" ]] || die "refusing symlink config file: ${CONFIG_FILE}"
+  [[ ! -L "$CONFIG_FILE" && -f "$CONFIG_FILE" ]] || return 0
+
+  local line key val
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ -z "$line" || "$line" == \#* || "$line" != *=* ]] && continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    if [[ ${#val} -ge 2 ]]; then
+      if [[ "${val:0:1}" == "'" && "${val: -1}" == "'" ]]; then
+        val="${val:1:${#val}-2}"
+      elif [[ "${val:0:1}" == '"' && "${val: -1}" == '"' ]]; then
+        val="${val:1:${#val}-2}"
+      fi
+    fi
+    case "$key" in
+      RPI_USER)       : "${RPI_USER:=$val}" ;;
+      RPI_HOST)       : "${RPI_HOST:=$val}" ;;
+      RPI_PORT)       : "${RPI_PORT:=$val}" ;;
+      RPI_LOCAL_PORT) : "${RPI_LOCAL_PORT:=$val}" ;;
+      RPI_URL)        : "${RPI_URL:=$val}" ;;
+      *)              ;;
+    esac
+  done < "$CONFIG_FILE"
+}
+
 if (( RESET_CONFIG )); then
+  [[ ! -L "$CONFIG_DIR" ]] || die "refusing symlink config directory: ${CONFIG_DIR}"
   rm -f "$CONFIG_FILE"
 fi
 
-# 1) Load saved config if present.
-if [[ -f "$CONFIG_FILE" ]]; then
-  # shellcheck disable=SC1090
-  source "$CONFIG_FILE"
-fi
+load_config
+: "${RPI_PORT:=9100}"
 
-# 2) Apply environment variable overrides.
-[[ -n "$ENV_RPI_USER" ]] && RPI_USER="$ENV_RPI_USER"
-[[ -n "$ENV_RPI_HOST" ]] && RPI_HOST="$ENV_RPI_HOST"
-[[ -n "$ENV_RPI_PORT" ]] && RPI_PORT="$ENV_RPI_PORT"
-[[ -n "$ENV_RPI_LOCAL_PORT" ]] && RPI_LOCAL_PORT="$ENV_RPI_LOCAL_PORT"
-[[ -n "$ENV_RPI_URL" ]] && RPI_URL="$ENV_RPI_URL"
+validate_user() {
+  local re='^[a-zA-Z0-9._][a-zA-Z0-9._-]*$'
+  [[ "$1" =~ $re ]] || die "invalid SSH username: $1"
+}
 
-# 3) Apply CLI flag overrides.
-[[ -n "$CLI_USER" ]] && RPI_USER="$CLI_USER"
-[[ -n "$CLI_HOST" ]] && RPI_HOST="$CLI_HOST"
-[[ -n "$CLI_PORT" ]] && RPI_PORT="$CLI_PORT"
-[[ -n "$CLI_LOCAL_PORT" ]] && RPI_LOCAL_PORT="$CLI_LOCAL_PORT"
-[[ -n "$CLI_URL" ]] && RPI_URL="$CLI_URL"
+validate_host() {
+  local re='^([a-zA-Z0-9][a-zA-Z0-9._-]*|\[[0-9a-fA-F:.%]+\]|[0-9a-fA-F:]+)$'
+  [[ "$1" =~ $re ]] || die "invalid SSH host: $1"
+}
 
-have() { command -v "$1" >/dev/null 2>&1; }
+validate_port() {
+  local label="$1" val="$2"
+  local re='^[1-9][0-9]{0,4}$'
+  if ! [[ "$val" =~ $re ]] || (( 10#$val < 1 || 10#$val > 65535 )); then
+    die "invalid ${label}: ${val} (must be 1..65535)"
+  fi
+}
+
+validate_url() {
+  local re='^https?://[^[:space:][:cntrl:]]+$'
+  [[ "$1" =~ $re ]] || die "invalid URL: $1 (must be http:// or https:// without whitespace)"
+}
 
 check_deps() {
   local missing=()
@@ -138,29 +158,37 @@ check_deps() {
     have ssh || missing+=("ssh")
   fi
   if (( ${#missing[@]} > 0 )); then
-    echo "Error: missing required tool(s): ${missing[*]}" >&2
-    echo "Run with --help to see requirements." >&2
-    exit 1
+    die "missing required tool(s): ${missing[*]} (run with --help to see requirements)"
   fi
 }
 
 check_deps
 
 save_config() {
-  mkdir -p "$CONFIG_DIR"
-  umask 077
-  {
-    printf 'RPI_USER=%q\n' "$RPI_USER"
-    printf 'RPI_HOST=%q\n' "$RPI_HOST"
-    printf 'RPI_PORT=%q\n' "$RPI_PORT"
-  } > "$CONFIG_FILE"
-  chmod 600 "$CONFIG_FILE"
+  validate_user "$RPI_USER"
+  validate_host "$RPI_HOST"
+  validate_port "port" "$RPI_PORT"
+
+  [[ ! -L "$CONFIG_DIR" ]] || die "refusing symlink config directory: ${CONFIG_DIR}"
+  [[ ! -L "$CONFIG_FILE" ]] || die "refusing symlink config file: ${CONFIG_FILE}"
+
+  install -d -m 0700 "$CONFIG_DIR"
+  local tmp
+  tmp="$(umask 077 && mktemp "${CONFIG_DIR}/tui.env.XXXXXX")"
+  if ! printf 'RPI_USER=%s\nRPI_HOST=%s\nRPI_PORT=%s\n' \
+       "$RPI_USER" "$RPI_HOST" "$RPI_PORT" > "$tmp"; then
+    rm -f "$tmp"
+    die "failed to write config to ${CONFIG_FILE}"
+  fi
+  mv -f "$tmp" "$CONFIG_FILE"
   echo "Saved connection settings to ${CONFIG_FILE}" >&2
 }
 
-# Prompt for user/host if not using direct URL and values are missing.
+# Prompt and validate before saving config or opening connections.
 PROMPTED=0
-if [[ -z "$RPI_URL" ]]; then
+if [[ -n "$RPI_URL" ]]; then
+  validate_url "$RPI_URL"
+else
   if [[ -z "$RPI_USER" && -t 0 ]]; then
     read -r -p "Raspberry Pi SSH user: " RPI_USER
     PROMPTED=1
@@ -170,16 +198,24 @@ if [[ -z "$RPI_URL" ]]; then
     PROMPTED=1
   fi
   if [[ -z "$RPI_USER" || -z "$RPI_HOST" ]]; then
-    echo "Error: SSH user and host are required (or pass --url)." >&2
-    echo "Run with --help for usage." >&2
-    exit 1
+    die "SSH user and host are required (or pass --url; run with --help for usage)"
   fi
+
+  validate_user "$RPI_USER"
+  validate_host "$RPI_HOST"
+  validate_port "port" "$RPI_PORT"
+  if [[ -n "$RPI_LOCAL_PORT" ]]; then
+    validate_port "local port" "$RPI_LOCAL_PORT"
+  fi
+
   if (( PROMPTED )); then
     save_config
   fi
 fi
 
-TUNNEL_PID=""
+TMP_DIR=""
+CTL_SOCK=""
+TUNNEL_SOCK=""
 ALT_SCREEN=0
 
 cleanup() {
@@ -187,61 +223,96 @@ cleanup() {
     printf '\033[?25h\033[?1049l'
     ALT_SCREEN=0
   fi
-  if [[ -n "$TUNNEL_PID" ]]; then
-    kill "$TUNNEL_PID" 2>/dev/null || true
-    wait "$TUNNEL_PID" 2>/dev/null || true
+  if [[ -n "$CTL_SOCK" && -S "$CTL_SOCK" ]]; then
+    ssh -S "$CTL_SOCK" -O exit -- "$RPI_HOST" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
+    rm -rf "$TMP_DIR"
   fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-pick_local_port() {
-  if [[ -n "$RPI_LOCAL_PORT" ]]; then
-    printf '%s' "$RPI_LOCAL_PORT"
-    return
+TMP_DIR="$(umask 077 && mktemp -d)"
+
+api_curl() {
+  local url="$1"
+  shift
+  local args=(-fsS -g --proto "=http,https" --proto-redir "=http,https" --connect-timeout 5)
+  if [[ -n "$TUNNEL_SOCK" ]]; then
+    args+=(--unix-socket "$TUNNEL_SOCK")
   fi
-  # Pick a random high port in 19100..29100
-  printf '%s' "$(( 19100 + RANDOM % 10000 ))"
+  if (( $# > 0 )); then
+    args+=("$@")
+  fi
+  curl "${args[@]}" -- "$url"
 }
 
 if [[ -n "$RPI_URL" ]]; then
   BASE_URL="${RPI_URL%/}"
 else
-  LOCAL_PORT="$(pick_local_port)"
-  BASE_URL="http://127.0.0.1:${LOCAL_PORT}"
+  CTL_SOCK="${TMP_DIR}/ctl.sock"
+  if [[ -n "$RPI_LOCAL_PORT" ]]; then
+    BASE_URL="http://127.0.0.1:${RPI_LOCAL_PORT}"
+    FORWARD_SPEC="127.0.0.1:${RPI_LOCAL_PORT}:127.0.0.1:${RPI_PORT}"
+  else
+    TUNNEL_SOCK="${TMP_DIR}/tunnel.sock"
+    BASE_URL="http://localhost"
+    FORWARD_SPEC="${TUNNEL_SOCK}:127.0.0.1:${RPI_PORT}"
+  fi
 
-  ssh -N \
+  ssh -f -N -M \
+    -S "$CTL_SOCK" \
+    -o ControlPersist=no \
+    -o ForwardAgent=no \
+    -o ForwardX11=no \
+    -o ForwardX11Trusted=no \
+    -o RequestTTY=no \
+    -o Tunnel=no \
+    -o PermitLocalCommand=no \
+    -o GatewayPorts=no \
+    -o ConnectTimeout=10 \
     -o ExitOnForwardFailure=yes \
     -o ServerAliveInterval=15 \
     -o ServerAliveCountMax=3 \
-    -L "127.0.0.1:${LOCAL_PORT}:127.0.0.1:${RPI_PORT}" \
-    "${RPI_USER}@${RPI_HOST}" &
-  TUNNEL_PID=$!
+    -L "$FORWARD_SPEC" \
+    -l "$RPI_USER" \
+    -- "$RPI_HOST" \
+    || die "SSH tunnel to ${RPI_USER}@${RPI_HOST} failed."
 
-  # Wait briefly for the tunnel & remote service to answer /api/health.
-  READY=0
-  for _ in $(seq 1 40); do
-    if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
-      echo "Error: SSH tunnel to ${RPI_USER}@${RPI_HOST} exited unexpectedly." >&2
-      exit 1
-    fi
-    if curl -fsS --max-time 1 "${BASE_URL}/api/health" >/dev/null 2>&1; then
-      READY=1
-      break
-    fi
-    sleep 0.15
-  done
-
-  if (( ! READY )); then
-    echo "Error: could not reach rpi-monitor via ${RPI_USER}@${RPI_HOST}:${RPI_PORT}." >&2
-    echo "Make sure rpi-monitor is running on the Raspberry Pi." >&2
-    exit 1
-  fi
+  api_curl "${BASE_URL}/api/health" --max-time 5 >/dev/null \
+    || die "could not reach rpi-monitor via ${RPI_USER}@${RPI_HOST}:${RPI_PORT} (make sure rpi-monitor is running)."
 fi
 
-SYSTEM_JSON="$(curl -fsS --max-time 5 "${BASE_URL}/api/system")"
+SYSTEM_JSON="$(api_curl "${BASE_URL}/api/system" --max-time 5)" \
+  || die "failed to fetch /api/system from ${BASE_URL}"
+jq -e 'type == "object"' >/dev/null <<< "$SYSTEM_JSON" \
+  || die "invalid JSON object received from /api/system"
 
 # Single jq program that renders a full ANSI TUI frame from (system, snapshot).
 read -r -d '' JQ_RENDER <<'JQ' || true
+def sanitize_str:
+  explode
+  | map(select(
+      (. >= 32 and . <= 126)
+      or (. >= 160 and (. < 8234 or . > 8238) and (. < 8294 or . > 8297))
+    ))
+  | implode;
+
+def sanitize_all:
+  walk(if type == "string" then sanitize_str else . end);
+
+def to_hex:
+  floor |
+  if . <= 0 then "0"
+  else
+    "0123456789abcdef" as $d |
+    [recurse(if . >= 16 then (. / 16 | floor) else empty end) | . % 16 | $d[.:.+1]]
+    | reverse | add
+  end;
+
 def c_reset: "\u001b[0m";
 def c_bold:  "\u001b[1m";
 def c_dim:   "\u001b[2m";
@@ -251,14 +322,9 @@ def c_green: "\u001b[1;32m";
 def c_yellow:"\u001b[1;33m";
 def c_red:   "\u001b[1;31m";
 
-def pct_color($p):
-  if $p >= 85 then c_red
-  elif $p >= 60 then c_yellow
-  else c_green end;
-
-def temp_color($t):
-  if $t >= 75 then c_red
-  elif $t >= 60 then c_yellow
+def level_color($v; $warn; $crit):
+  if $v >= $crit then c_red
+  elif $v >= $warn then c_yellow
   else c_green end;
 
 def rpad($w):
@@ -270,11 +336,11 @@ def lpad($w):
 def round1: ((. * 10 | round) / 10);
 
 def fmt1:
-  ((. * 10 | round) / 10 | tostring) | if contains(".") then . else . + ".0" end;
+  (round1 | tostring) | if contains(".") then . else . + ".0" end;
 
 def bar($pct; $width):
   (($pct | if . < 0 then 0 elif . > 100 then 100 else . end) * $width / 100 | round) as $filled |
-  pct_color($pct) + ("█" * $filled) + c_dim + ("░" * ($width - $filled)) + c_reset;
+  level_color($pct; 60; 85) + ("█" * $filled) + c_dim + ("░" * ($width - $filled)) + c_reset;
 
 def fmt_bytes:
   if . >= 1073741824 then ((. / 1073741824) | round1 | tostring) + " GiB"
@@ -295,8 +361,8 @@ def fmt_uptime:
   ($s % 60) as $sec |
   (if $d > 0 then "\($d)d " else "" end) + "\($h)h \($m)m \($sec)s";
 
-. as $snap |
-$sys as $s |
+(sanitize_all) as $snap |
+($sys | sanitize_all) as $s |
 
 # Header
 (
@@ -313,7 +379,7 @@ $sys as $s |
   (if $snap.cpu.throttled_flags != null then
     c_dim + "  Throttled: " +
     (if $snap.cpu.throttled_flags == 0 then c_green + "OK (0x0)"
-     else c_red + "0x\($snap.cpu.throttled_flags)" end) + c_reset
+     else c_red + "0x\($snap.cpu.throttled_flags | to_hex)" end) + c_reset
    else "" end) + "\n"
 ),
 
@@ -367,7 +433,7 @@ $sys as $s |
   (if $snap.gpu != null then
     "  GPU    " + ($snap.gpu.model // "GPU") +
     (if $snap.gpu.temperature_celsius != null then
-      "  " + temp_color($snap.gpu.temperature_celsius) + "\($snap.gpu.temperature_celsius | round1)°C" + c_reset
+      "  " + level_color($snap.gpu.temperature_celsius; 60; 75) + "\($snap.gpu.temperature_celsius | round1)°C" + c_reset
      else "" end) +
     (if $snap.gpu.clock_mhz != null then
       "  \($snap.gpu.clock_mhz | round) MHz"
@@ -384,7 +450,7 @@ $sys as $s |
     | unique_by(.label)
     | map(
         "  Temp   " + (.label | rpad(24)) + " " +
-        temp_color(.celsius) + "\(.celsius | round1)°C" + c_reset +
+        level_color(.celsius; 60; 75) + "\(.celsius | round1)°C" + c_reset +
         c_dim + " (" + .source + ")" + c_reset
       )
     | join("\n")
@@ -402,7 +468,7 @@ $sys as $s |
         " R:" + (.read_bytes_per_sec | fmt_rate | lpad(10)) +
         "  W:" + (.write_bytes_per_sec | fmt_rate | lpad(10)) +
         (if .temperature_celsius != null then
-          "  " + temp_color(.temperature_celsius) + "\(.temperature_celsius | round1)°C" + c_reset
+          "  " + level_color(.temperature_celsius; 60; 75) + "\(.temperature_celsius | round1)°C" + c_reset
          else "" end)
       )
     | join("\n")
@@ -465,7 +531,7 @@ JQ
 render_snapshot() {
   local json="$1"
   local frame
-  frame="$(printf '%s' "$json" | jq -r --argjson sys "$SYSTEM_JSON" "$JQ_RENDER")"
+  frame="$(jq -r --argjson sys "$SYSTEM_JSON" "$JQ_RENDER" <<< "$json")"
   if (( ONCE )); then
     printf '%s\n' "$frame"
   else
@@ -474,7 +540,8 @@ render_snapshot() {
 }
 
 if (( ONCE )); then
-  SNAP_JSON="$(curl -fsS --max-time 5 "${BASE_URL}/api/snapshot")"
+  SNAP_JSON="$(api_curl "${BASE_URL}/api/snapshot" --max-time 5)" \
+    || die "failed to fetch /api/snapshot from ${BASE_URL}"
   render_snapshot "$SNAP_JSON"
   exit 0
 fi
@@ -484,10 +551,30 @@ if [[ -t 1 ]]; then
   ALT_SCREEN=1
 fi
 
-curl -fsSN "${BASE_URL}/api/stream" | while IFS= read -r line; do
+STREAM_ERR="${TMP_DIR}/stream.err"
+set +e
+api_curl "${BASE_URL}/api/stream" -N 2>"$STREAM_ERR" | while IFS= read -r line; do
+  line="${line%$'\r'}"
   if [[ "$line" == data:* ]]; then
     payload="${line#data:}"
     payload="${payload# }"
-    [[ -n "$payload" ]] && render_snapshot "$payload"
+    [[ -n "$payload" ]] && { render_snapshot "$payload" 2>/dev/null || true; }
   fi
 done
+STREAM_RC=${PIPESTATUS[0]}
+set -e
+
+if (( ALT_SCREEN )); then
+  printf '\033[?25h\033[?1049l'
+  ALT_SCREEN=0
+fi
+
+if (( STREAM_RC != 0 )); then
+  err_msg=""
+  [[ -s "$STREAM_ERR" ]] && err_msg="$(<"$STREAM_ERR")"
+  if [[ -n "$err_msg" ]]; then
+    die "telemetry stream disconnected: ${err_msg}"
+  else
+    die "telemetry stream disconnected (exit ${STREAM_RC})"
+  fi
+fi

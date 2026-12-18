@@ -10,14 +10,38 @@ Environment=RUST_LOG=info
 EnvironmentFile=-/etc/default/rpi-monitor
 Restart=on-failure
 RestartSec=3
+TimeoutStopSec=10
 
-# Minimal privileges: `video` group allows `vcgencmd` without root.
+# Minimal privileges: `video` group allows `vcgencmd` (/dev/vchiq) without root.
+# Note: /proc visibility is intentionally preserved for process telemetry.
 DynamicUser=yes
 SupplementaryGroups=video
 NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+UMask=0077
+DevicePolicy=closed
+DeviceAllow=/dev/vchiq rw
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @reboot @swap @module @debug @clock @cpu-emulation @obsolete
+TasksMax=16
+LimitNOFILE=512
 MemoryMax=64M
 
 [Install]
