@@ -23,3 +23,4 @@ Work is tracked with `tk` tickets (stored in `.tickets/`, **not git-tracked**; s
 - Don't commit `.tickets/`.
 - Don't merge or push without the user's go-ahead.
 - Found unrelated work? `tk create` a new ticket, don't widen the current one.
+- Comments in code are forbidden.
