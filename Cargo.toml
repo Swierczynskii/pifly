@@ -1,5 +1,5 @@
 [package]
-name = "rpi-monitor"
+name = "pifly"
 version = "0.0.3"
 edition = "2024"
 description = "Lightweight on-demand Raspberry Pi system telemetry service (REST + WebSocket + SSE)"

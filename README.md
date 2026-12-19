@@ -1,4 +1,4 @@
-# rpi-monitor
+# pifly
 
 > **Status: Early-stage development (`v0.0.3`)** — APIs and payload fields may still change.
 > Currently supports **Raspberry Pi OS (Debian-based, 64-bit `aarch64`) only**.
@@ -26,7 +26,7 @@ A lightweight, **on-demand** system telemetry service written in Rust for **Rasp
 
 ### Quick Examples
 
-Run on the Raspberry Pi (or through an SSH tunnel / reverse proxy, since `rpi-monitor` binds to `127.0.0.1:9100` by default):
+Run on the Raspberry Pi (or through an SSH tunnel / reverse proxy, since `pifly` binds to `127.0.0.1:9100` by default):
 
 ```bash
 # Check health & verify idle state
@@ -52,16 +52,16 @@ websocat ws://127.0.0.1:9100/api/ws
 
 ## Terminal UI Client (`scripts/rpi-tui.sh`)
 
-A lightweight Bash TUI client is included in [`scripts/rpi-tui.sh`](scripts/rpi-tui.sh). It connects to `rpi-monitor` over an automatic temporary SSH tunnel (using a private `0700` Unix domain socket by default, so no local TCP port or extra firewall ports are exposed) or a direct HTTP(S) URL, renders live CPU, memory, GPU, temperatures, storage, network, and top processes, and cleanly closes the stream on `Ctrl+C` so the Pi immediately returns to idle.
+A lightweight Bash TUI client is included in [`scripts/rpi-tui.sh`](scripts/rpi-tui.sh). It connects to `pifly` over an automatic temporary SSH tunnel (using a private `0700` Unix domain socket by default, so no local TCP port or extra firewall ports are exposed) or a direct HTTP(S) URL, renders live CPU, memory, GPU, temperatures, storage, network, and top processes, and cleanly closes the stream on `Ctrl+C` so the Pi immediately returns to idle.
 
 ### Requirements
 
 - **Local machine:** `bash` (4+), `curl`, `jq`, and `ssh` (unless using `--url`).
-- **Raspberry Pi:** `rpi-monitor` running and listening on the configured port (default `9100`).
+- **Raspberry Pi:** `pifly` running and listening on the configured port (default `9100`).
 
 ### Usage
 
-Pass the SSH user and host via CLI flags, environment variables, or omit them on the first run to be prompted interactively — prompted values are automatically saved as a plain `KEY=VALUE` file (not executed as shell) to `${XDG_CONFIG_HOME:-~/.config}/rpi-monitor/tui.env` (mode `600`) so subsequent runs connect without prompting (use `--reset-config` to clear):
+Pass the SSH user and host via CLI flags, environment variables, or omit them on the first run to be prompted interactively — prompted values are automatically saved as a plain `KEY=VALUE` file (not executed as shell) to `${XDG_CONFIG_HOME:-~/.config}/pifly/tui.env` (mode `600`) so subsequent runs connect without prompting (use `--reset-config` to clear):
 
 ```bash
 # Interactive first run (prompts once and saves for future runs)
@@ -88,13 +88,13 @@ All options can be passed as CLI flags or environment variables:
 
 | Flag | Environment Variable | Default | Description |
 |---|---|---|---|
-| `--bind` | `RPI_MONITOR_BIND` | `127.0.0.1:9100` | Listen address and port (localhost-only by default) |
-| `--interval-ms` | `RPI_MONITOR_INTERVAL_MS` | `1000` | Sampling interval while streaming (`100..=60000` ms) |
-| `--process-interval-ms` | `RPI_MONITOR_PROCESS_INTERVAL_MS` | `3000` | Interval between `/proc` process table rescans (`100..=60000` ms) |
-| `--top-processes` | `RPI_MONITOR_TOP_PROCESSES` | `15` | Max top processes included (`0` disables `/proc` scan) |
-| `--max-listeners` | `RPI_MONITOR_MAX_LISTENERS` | `32` | Max concurrent streaming (`/api/ws`, `/api/stream`) clients (`1..=1024`) |
-| `--cors-origin` | `RPI_MONITOR_CORS_ORIGIN` | *(none)* | Allowed cross-origin URL (disabled unless explicitly allowlisted) |
-| `--enable-smartctl` | `RPI_MONITOR_ENABLE_SMARTCTL` | `false` | Optional `smartctl` fallback for SATA/USB drive temperatures (cached 30s) |
+| `--bind` | `PIFLY_BIND` | `127.0.0.1:9100` | Listen address and port (localhost-only by default) |
+| `--interval-ms` | `PIFLY_INTERVAL_MS` | `1000` | Sampling interval while streaming (`100..=60000` ms) |
+| `--process-interval-ms` | `PIFLY_PROCESS_INTERVAL_MS` | `3000` | Interval between `/proc` process table rescans (`100..=60000` ms) |
+| `--top-processes` | `PIFLY_TOP_PROCESSES` | `15` | Max top processes included (`0` disables `/proc` scan) |
+| `--max-listeners` | `PIFLY_MAX_LISTENERS` | `32` | Max concurrent streaming (`/api/ws`, `/api/stream`) clients (`1..=1024`) |
+| `--cors-origin` | `PIFLY_CORS_ORIGIN` | *(none)* | Allowed cross-origin URL (disabled unless explicitly allowlisted) |
+| `--enable-smartctl` | `PIFLY_ENABLE_SMARTCTL` | `false` | Optional `smartctl` fallback for SATA/USB drive temperatures (cached 30s) |
 | — | `RUST_LOG` | `info` | Log level (`error`, `warn`, `info`, `debug`) |
 
 ### Storage & GPU Telemetry Notes
@@ -107,10 +107,10 @@ All options can be passed as CLI flags or environment variables:
 
 ## Security
 
-- **Localhost-only by default:** `rpi-monitor` serves unauthenticated HTTP and binds to `127.0.0.1:9100` by default. For remote monitoring, prefer `scripts/rpi-tui.sh` over SSH or put `rpi-monitor` behind an authenticated HTTPS reverse proxy or VPN rather than exposing it directly on the network.
-- **CORS & WebSocket Origin checks:** Cross-origin CORS headers are disabled by default unless `--cors-origin` / `RPI_MONITOR_CORS_ORIGIN` is explicitly configured. WebSocket upgrade requests (`/api/ws`) validate the `Origin` header against the request `Host` or the allowlisted `--cors-origin`.
-- **Tight `systemd` sandboxing:** `deploy/rpi-monitor.service` runs under `DynamicUser=yes` with no capabilities, restricted syscalls, and `DevicePolicy=closed` (allowing only `/dev/vchiq rw` via the `video` group for `vcgencmd`).
-- **Using `--enable-smartctl` under `systemd`:** Prefer loading the kernel `drivetemp` module (`sudo modprobe drivetemp`) so drive temperatures are exposed via `hwmon` without extra privileges. If you still need `--enable-smartctl`, add a `systemd` drop-in (`sudo systemctl edit rpi-monitor`) granting the required raw-I/O access for the target block device(s):
+- **Localhost-only by default:** `pifly` serves unauthenticated HTTP and binds to `127.0.0.1:9100` by default. For remote monitoring, prefer `scripts/rpi-tui.sh` over SSH or put `pifly` behind an authenticated HTTPS reverse proxy or VPN rather than exposing it directly on the network.
+- **CORS & WebSocket Origin checks:** Cross-origin CORS headers are disabled by default unless `--cors-origin` / `PIFLY_CORS_ORIGIN` is explicitly configured. WebSocket upgrade requests (`/api/ws`) validate the `Origin` header against the request `Host` or the allowlisted `--cors-origin`.
+- **Tight `systemd` sandboxing:** `deploy/pifly.service` runs under `DynamicUser=yes` with no capabilities, restricted syscalls, and `DevicePolicy=closed` (allowing only `/dev/vchiq rw` via the `video` group for `vcgencmd`).
+- **Using `--enable-smartctl` under `systemd`:** Prefer loading the kernel `drivetemp` module (`sudo modprobe drivetemp`) so drive temperatures are exposed via `hwmon` without extra privileges. If you still need `--enable-smartctl`, add a `systemd` drop-in (`sudo systemctl edit pifly`) granting the required raw-I/O access for the target block device(s):
 
 ```ini
 [Service]
@@ -128,7 +128,7 @@ DeviceAllow=/dev/sda r
 
 ```bash
 cargo build --release
-./target/release/rpi-monitor
+./target/release/pifly
 ```
 
 ### Option B: Cross-compile from an x86_64 Linux PC for Pi 4/5 (`aarch64`)
@@ -141,10 +141,10 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
   cargo build --release --target aarch64-unknown-linux-gnu
 ```
 
-Copy `target/aarch64-unknown-linux-gnu/release/rpi-monitor` to your user home directory on the Pi (avoid world-writable `/tmp`):
+Copy `target/aarch64-unknown-linux-gnu/release/pifly` to your user home directory on the Pi (avoid world-writable `/tmp`):
 
 ```bash
-scp target/aarch64-unknown-linux-gnu/release/rpi-monitor pi@<pi-ip>:~/rpi-monitor
+scp target/aarch64-unknown-linux-gnu/release/pifly pi@<pi-ip>:~/pifly
 ```
 
 ### Install as a `systemd` Service
@@ -152,21 +152,21 @@ scp target/aarch64-unknown-linux-gnu/release/rpi-monitor pi@<pi-ip>:~/rpi-monito
 On the Raspberry Pi:
 
 ```bash
-sudo install -m 0755 ~/rpi-monitor /usr/local/bin/rpi-monitor
-sudo install -m 0644 deploy/rpi-monitor.service /etc/systemd/system/rpi-monitor.service
+sudo install -m 0755 ~/pifly /usr/local/bin/pifly
+sudo install -m 0644 deploy/pifly.service /etc/systemd/system/pifly.service
 sudo systemctl daemon-reload
-sudo systemctl enable --now rpi-monitor
-sudo systemctl status rpi-monitor
+sudo systemctl enable --now pifly
+sudo systemctl status pifly
 ```
 
-To customize settings, create `/etc/default/rpi-monitor`:
+To customize settings, create `/etc/default/pifly`:
 
 ```ini
 # Keep 127.0.0.1:9100 for SSH tunnel / reverse proxy access;
 # change to 0.0.0.0:9100 only on a trusted LAN.
-RPI_MONITOR_BIND=127.0.0.1:9100
-RPI_MONITOR_INTERVAL_MS=1000
-RPI_MONITOR_TOP_PROCESSES=15
+PIFLY_BIND=127.0.0.1:9100
+PIFLY_INTERVAL_MS=1000
+PIFLY_TOP_PROCESSES=15
 ```
 
-Then restart: `sudo systemctl restart rpi-monitor`.
+Then restart: `sudo systemctl restart pifly`.

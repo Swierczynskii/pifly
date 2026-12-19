@@ -315,6 +315,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
+name = "pifly"
+version = "0.0.3"
+dependencies = [
+ "axum",
+ "futures-util",
+ "http-body-util",
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower",
+]
+
+[[package]]
 name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -380,20 +394,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76afc826de14238e6e8c374ddcc1fa19e374fd8dd986b0d2af0d02377261d83c"
 dependencies = [
  "getrandom",
-]
-
-[[package]]
-name = "rpi-monitor"
-version = "0.0.3"
-dependencies = [
- "axum",
- "futures-util",
- "http-body-util",
- "libc",
- "serde",
- "serde_json",
- "tokio",
- "tower",
 ]
 
 [[package]]

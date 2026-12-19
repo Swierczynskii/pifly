@@ -10,11 +10,11 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use rpi_monitor::api;
-use rpi_monitor::collectors::LinuxCollector;
-use rpi_monitor::config::Config;
-use rpi_monitor::hub::TelemetryHub;
-use rpi_monitor::{log_info, log_warn};
+use pifly::api;
+use pifly::collectors::LinuxCollector;
+use pifly::config::Config;
+use pifly::hub::TelemetryHub;
+use pifly::{log_info, log_warn};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -36,7 +36,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = LimitedListener::new(tcp_listener, max_connections);
 
     log_info!(
-        "rpi-monitor listening on {} (interval_ms={}, process_interval_ms={}, top_processes={}, max_listeners={}, max_connections={}, enable_smartctl={}, cors_origins={})",
+        "pifly listening on {} (interval_ms={}, process_interval_ms={}, top_processes={}, max_listeners={}, max_connections={}, enable_smartctl={}, cors_origins={})",
         config.bind,
         config.interval_ms,
         config.process_interval_ms,

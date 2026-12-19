@@ -5,9 +5,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/rpi-monitor
+ExecStart=/usr/local/bin/pifly
 Environment=RUST_LOG=info
-EnvironmentFile=-/etc/default/rpi-monitor
+EnvironmentFile=-/etc/default/pifly
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=10

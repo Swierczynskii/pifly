@@ -9,16 +9,16 @@ const DEFAULT_MAX_LISTENERS: usize = 32;
 const HELP_TEXT: &str = "\
 Lightweight on-demand Raspberry Pi telemetry service
 
-Usage: rpi-monitor [OPTIONS]
+Usage: pifly [OPTIONS]
 
 Options:
-      --bind <ADDR>                    Bind address [env: RPI_MONITOR_BIND] [default: 127.0.0.1:9100]
-      --interval-ms <MS>               Sampling interval in ms (100..=60000) [env: RPI_MONITOR_INTERVAL_MS] [default: 1000]
-      --process-interval-ms <MS>       Process rescan interval in ms (100..=60000) [env: RPI_MONITOR_PROCESS_INTERVAL_MS] [default: 3000]
-      --top-processes <N>              Max top processes in snapshots (0..=500) [env: RPI_MONITOR_TOP_PROCESSES] [default: 15]
-      --enable-smartctl[=<BOOL>]       Enable smartctl fallback for disk temps [env: RPI_MONITOR_ENABLE_SMARTCTL]
-      --max-listeners <N>              Max concurrent streaming listeners (1..=1024) [env: RPI_MONITOR_MAX_LISTENERS] [default: 32]
-      --cors-origin <ORIGIN>           Allowed CORS origin (repeatable or comma-separated) [env: RPI_MONITOR_CORS_ORIGIN]
+      --bind <ADDR>                    Bind address [env: PIFLY_BIND] [default: 127.0.0.1:9100]
+      --interval-ms <MS>               Sampling interval in ms (100..=60000) [env: PIFLY_INTERVAL_MS] [default: 1000]
+      --process-interval-ms <MS>       Process rescan interval in ms (100..=60000) [env: PIFLY_PROCESS_INTERVAL_MS] [default: 3000]
+      --top-processes <N>              Max top processes in snapshots (0..=500) [env: PIFLY_TOP_PROCESSES] [default: 15]
+      --enable-smartctl[=<BOOL>]       Enable smartctl fallback for disk temps [env: PIFLY_ENABLE_SMARTCTL]
+      --max-listeners <N>              Max concurrent streaming listeners (1..=1024) [env: PIFLY_MAX_LISTENERS] [default: 32]
+      --cors-origin <ORIGIN>           Allowed CORS origin (repeatable or comma-separated) [env: PIFLY_CORS_ORIGIN]
   -h, --help                           Print help
   -V, --version                        Print version
 ";
@@ -79,7 +79,7 @@ impl Config {
                 "-h" | "--help" => return Ok(ParseOutcome::ExitOk(HELP_TEXT.to_string())),
                 "-V" | "--version" => {
                     return Ok(ParseOutcome::ExitOk(format!(
-                        "rpi-monitor {}\n",
+                        "pifly {}\n",
                         env!("CARGO_PKG_VERSION")
                     )));
                 }
@@ -130,48 +130,48 @@ impl Config {
 
         let bind = match cli_bind {
             Some(v) => v,
-            None => match env_non_empty(&env_fn, "RPI_MONITOR_BIND") {
-                Some(v) => parse_socket_addr("RPI_MONITOR_BIND", &v)?,
+            None => match env_non_empty(&env_fn, "PIFLY_BIND") {
+                Some(v) => parse_socket_addr("PIFLY_BIND", &v)?,
                 None => SocketAddr::from(([127, 0, 0, 1], 9100)),
             },
         };
 
         let interval_ms = match cli_interval_ms {
             Some(v) => v,
-            None => match env_non_empty(&env_fn, "RPI_MONITOR_INTERVAL_MS") {
-                Some(v) => parse_u64_range("RPI_MONITOR_INTERVAL_MS", &v, 100, 60_000)?,
+            None => match env_non_empty(&env_fn, "PIFLY_INTERVAL_MS") {
+                Some(v) => parse_u64_range("PIFLY_INTERVAL_MS", &v, 100, 60_000)?,
                 None => DEFAULT_INTERVAL_MS,
             },
         };
 
         let process_interval_ms = match cli_process_interval_ms {
             Some(v) => v,
-            None => match env_non_empty(&env_fn, "RPI_MONITOR_PROCESS_INTERVAL_MS") {
-                Some(v) => parse_u64_range("RPI_MONITOR_PROCESS_INTERVAL_MS", &v, 100, 60_000)?,
+            None => match env_non_empty(&env_fn, "PIFLY_PROCESS_INTERVAL_MS") {
+                Some(v) => parse_u64_range("PIFLY_PROCESS_INTERVAL_MS", &v, 100, 60_000)?,
                 None => DEFAULT_PROCESS_INTERVAL_MS,
             },
         };
 
         let top_processes = match cli_top_processes {
             Some(v) => v,
-            None => match env_non_empty(&env_fn, "RPI_MONITOR_TOP_PROCESSES") {
-                Some(v) => parse_u16_range("RPI_MONITOR_TOP_PROCESSES", &v, 0, 500)?,
+            None => match env_non_empty(&env_fn, "PIFLY_TOP_PROCESSES") {
+                Some(v) => parse_u16_range("PIFLY_TOP_PROCESSES", &v, 0, 500)?,
                 None => DEFAULT_TOP_PROCESSES,
             },
         };
 
         let enable_smartctl = match cli_enable_smartctl {
             Some(v) => v,
-            None => match env_non_empty(&env_fn, "RPI_MONITOR_ENABLE_SMARTCTL") {
-                Some(v) => parse_bool("RPI_MONITOR_ENABLE_SMARTCTL", &v)?,
+            None => match env_non_empty(&env_fn, "PIFLY_ENABLE_SMARTCTL") {
+                Some(v) => parse_bool("PIFLY_ENABLE_SMARTCTL", &v)?,
                 None => false,
             },
         };
 
         let max_listeners = match cli_max_listeners {
             Some(v) => v,
-            None => match env_non_empty(&env_fn, "RPI_MONITOR_MAX_LISTENERS") {
-                Some(v) => parse_usize_range("RPI_MONITOR_MAX_LISTENERS", &v, 1, 1024)?,
+            None => match env_non_empty(&env_fn, "PIFLY_MAX_LISTENERS") {
+                Some(v) => parse_usize_range("PIFLY_MAX_LISTENERS", &v, 1, 1024)?,
                 None => DEFAULT_MAX_LISTENERS,
             },
         };
@@ -180,7 +180,7 @@ impl Config {
             Some(v) => v,
             None => {
                 let mut list = Vec::new();
-                if let Some(v) = env_non_empty(&env_fn, "RPI_MONITOR_CORS_ORIGIN") {
+                if let Some(v) = env_non_empty(&env_fn, "PIFLY_CORS_ORIGIN") {
                     extend_origins(&mut list, &v);
                 }
                 list
@@ -349,13 +349,13 @@ mod tests {
     #[test]
     fn env_overrides_and_cli_precedence() {
         let env = [
-            ("RPI_MONITOR_BIND", "127.0.0.1:9111"),
-            ("RPI_MONITOR_INTERVAL_MS", "2000"),
-            ("RPI_MONITOR_PROCESS_INTERVAL_MS", "4000"),
-            ("RPI_MONITOR_TOP_PROCESSES", "40"),
-            ("RPI_MONITOR_ENABLE_SMARTCTL", "yes"),
-            ("RPI_MONITOR_MAX_LISTENERS", "16"),
-            ("RPI_MONITOR_CORS_ORIGIN", " https://a.example , https://b.example "),
+            ("PIFLY_BIND", "127.0.0.1:9111"),
+            ("PIFLY_INTERVAL_MS", "2000"),
+            ("PIFLY_PROCESS_INTERVAL_MS", "4000"),
+            ("PIFLY_TOP_PROCESSES", "40"),
+            ("PIFLY_ENABLE_SMARTCTL", "yes"),
+            ("PIFLY_MAX_LISTENERS", "16"),
+            ("PIFLY_CORS_ORIGIN", " https://a.example , https://b.example "),
         ];
 
         let from_env = run_cfg(&[], &env);
@@ -390,15 +390,15 @@ mod tests {
     #[test]
     fn bool_env_values_are_parsed_strictly() {
         for truthy in ["1", "true", "TRUE", "yes", "on"] {
-            let cfg = run_cfg(&[], &[("RPI_MONITOR_ENABLE_SMARTCTL", truthy)]);
+            let cfg = run_cfg(&[], &[("PIFLY_ENABLE_SMARTCTL", truthy)]);
             assert!(cfg.enable_smartctl, "expected true for {truthy}");
         }
         for falsy in ["0", "false", "FALSE", "no", "off"] {
-            let cfg = run_cfg(&[], &[("RPI_MONITOR_ENABLE_SMARTCTL", falsy)]);
+            let cfg = run_cfg(&[], &[("PIFLY_ENABLE_SMARTCTL", falsy)]);
             assert!(!cfg.enable_smartctl, "expected false for {falsy}");
         }
         let err = Config::parse_from::<[&str; 0], _>([], |k| {
-            (k == "RPI_MONITOR_ENABLE_SMARTCTL").then(|| "maybe".to_string())
+            (k == "PIFLY_ENABLE_SMARTCTL").then(|| "maybe".to_string())
         });
         assert!(err.is_err());
     }
@@ -423,7 +423,7 @@ mod tests {
         }
         match Config::parse_from(["-V"], no_env).unwrap() {
             ParseOutcome::ExitOk(text) => {
-                assert_eq!(text, format!("rpi-monitor {}\n", env!("CARGO_PKG_VERSION")));
+                assert_eq!(text, format!("pifly {}\n", env!("CARGO_PKG_VERSION")));
             }
             ParseOutcome::Run(_) => panic!("expected ExitOk for -V"),
         }

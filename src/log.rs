@@ -33,9 +33,7 @@ pub fn parse_rust_log(raw: &str) -> u8 {
         if let Some((target, level_str)) = part.split_once('=') {
             if let Some(level) = parse_level_word(level_str) {
                 let target = target.trim();
-                if target.eq_ignore_ascii_case("rpi_monitor")
-                    || target.eq_ignore_ascii_case("rpi-monitor")
-                {
+                if target.eq_ignore_ascii_case("pifly") {
                     matched_target = Some(level);
                 } else {
                     fallback = Some(level);
@@ -109,8 +107,8 @@ mod tests {
         assert_eq!(parse_rust_log("info"), INFO);
         assert_eq!(parse_rust_log("debug"), DEBUG);
         assert_eq!(parse_rust_log("trace"), TRACE);
-        assert_eq!(parse_rust_log("rpi_monitor=debug"), DEBUG);
-        assert_eq!(parse_rust_log("warn,rpi_monitor=trace"), TRACE);
+        assert_eq!(parse_rust_log("pifly=debug"), DEBUG);
+        assert_eq!(parse_rust_log("warn,pifly=trace"), TRACE);
         assert_eq!(parse_rust_log("other=error"), ERROR);
         assert_eq!(parse_rust_log("invalid"), INFO);
         assert_eq!(parse_rust_log(""), INFO);

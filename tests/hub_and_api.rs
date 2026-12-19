@@ -8,11 +8,11 @@ use http_body_util::BodyExt;
 use tokio::time::{sleep, timeout};
 use tower::ServiceExt;
 
-use rpi_monitor::api;
-use rpi_monitor::collector::TelemetryCollector;
-use rpi_monitor::collectors::LinuxCollector;
-use rpi_monitor::hub::{TelemetryHub, TooManyListeners};
-use rpi_monitor::model::{HealthResponse, ProcessInfo, SystemInfo, TelemetrySnapshot};
+use pifly::api;
+use pifly::collector::TelemetryCollector;
+use pifly::collectors::LinuxCollector;
+use pifly::hub::{TelemetryHub, TooManyListeners};
+use pifly::model::{HealthResponse, ProcessInfo, SystemInfo, TelemetrySnapshot};
 
 struct CountingCollector {
     snapshot_calls: Arc<AtomicUsize>,

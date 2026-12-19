@@ -2,13 +2,13 @@
 set -euo pipefail
 
 # -----------------------------------------------------------------------------
-# rpi-tui.sh — Lightweight terminal UI client for rpi-monitor.
+# rpi-tui.sh — Lightweight terminal UI client for pifly.
 # Connects via an automatic temporary SSH tunnel (or direct URL) and renders
-# live telemetry from /api/stream. Closes cleanly on Ctrl+C so rpi-monitor
+# live telemetry from /api/stream. Closes cleanly on Ctrl+C so pifly
 # immediately returns to idle.
 # -----------------------------------------------------------------------------
 
-CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/rpi-monitor"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/pifly"
 CONFIG_FILE="${CONFIG_DIR}/tui.env"
 
 RPI_USER="${RPI_USER:-}"
@@ -34,7 +34,7 @@ have() {
 
 usage() {
   cat <<'EOF'
-rpi-tui.sh - Terminal UI client for rpi-monitor
+rpi-tui.sh - Terminal UI client for pifly
 
 Usage:
   rpi-tui.sh [OPTIONS]
@@ -42,7 +42,7 @@ Usage:
 Connection options (priority: CLI flags > env vars > saved config):
   -u, --user <USER>         SSH username on the Raspberry Pi (env: RPI_USER)
   -H, --host <HOST>         SSH hostname or IP of the Raspberry Pi (env: RPI_HOST)
-  -p, --port <PORT>         Remote rpi-monitor port [default: 9100] (env: RPI_PORT)
+  -p, --port <PORT>         Remote pifly port [default: 9100] (env: RPI_PORT)
       --local-port <PORT>   Local TCP port for the SSH tunnel
                             [default: private Unix domain socket]
                             (env: RPI_LOCAL_PORT)
@@ -56,7 +56,7 @@ Connection options (priority: CLI flags > env vars > saved config):
 Interactive fallback & saved config:
   If neither --url nor both --user and --host (via CLI, env, or saved config)
   are set, the script prompts interactively for SSH user and host and saves
-  them as plain KEY=VALUE lines to ${XDG_CONFIG_HOME:-~/.config}/rpi-monitor/tui.env
+  them as plain KEY=VALUE lines to ${XDG_CONFIG_HOME:-~/.config}/pifly/tui.env
   (mode 600) for future runs.
 
 Requirements:
@@ -66,7 +66,7 @@ Requirements:
     - jq
     - ssh (with key-based or password auth to the Raspberry Pi, unless --url is used)
   Raspberry Pi:
-    - rpi-monitor service running and listening on the configured port (default 9100)
+    - pifly service running and listening on the configured port (default 9100)
 
 Examples:
   rpi-tui.sh
@@ -283,7 +283,7 @@ else
     || die "SSH tunnel to ${RPI_USER}@${RPI_HOST} failed."
 
   api_curl "${BASE_URL}/api/health" --max-time 5 >/dev/null \
-    || die "could not reach rpi-monitor via ${RPI_USER}@${RPI_HOST}:${RPI_PORT} (make sure rpi-monitor is running)."
+    || die "could not reach pifly via ${RPI_USER}@${RPI_HOST}:${RPI_PORT} (make sure pifly is running)."
 fi
 
 SYSTEM_JSON="$(api_curl "${BASE_URL}/api/system" --max-time 5)" \
@@ -525,7 +525,7 @@ def fmt_uptime:
   )
 ),
 
-"\n" + c_dim + "Press Ctrl+C to quit (rpi-monitor returns to idle automatically)." + c_reset
+"\n" + c_dim + "Press Ctrl+C to quit (pifly returns to idle automatically)." + c_reset
 JQ
 
 render_snapshot() {
