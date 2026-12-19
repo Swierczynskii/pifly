@@ -1,9 +1,9 @@
-# pifly
+# pifly🪰
 
 > **Status: Early-stage development (`v0.0.3`)** — APIs and payload fields may still change.
 > Currently supports **Raspberry Pi OS (Debian-based, 64-bit `aarch64`) only**.
 
-A lightweight, **on-demand** system telemetry service written in Rust for **Raspberry Pi 4 / 5** running **Raspberry Pi OS (Debian-based)**.
+A lightweight, **on-demand** system telemetry service written in Rust for **Raspberry Pi 4 / 5** running **Raspberry Pi OS (Debian-based)**. Absolutely vibecoded.
 
 ## Key Design: Zero Idle Overhead
 
