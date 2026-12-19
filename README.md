@@ -129,6 +129,8 @@ DeviceAllow=/dev/sda r
 ```bash
 cargo build --release
 ./target/release/pifly
+cp target/release/pifly ~/pifly
+cp deploy/pifly.service ~/pifly.service
 ```
 
 ### Option B: Cross-compile from an x86_64 Linux PC for Pi 4/5 (`aarch64`)
@@ -141,19 +143,20 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
   cargo build --release --target aarch64-unknown-linux-gnu
 ```
 
-Copy `target/aarch64-unknown-linux-gnu/release/pifly` to your user home directory on the Pi (avoid world-writable `/tmp`):
+Copy the binary **and** the service file to your user home directory on the Pi (avoid world-writable `/tmp`). The service file is not part of the binary, so it must be copied explicitly:
 
 ```bash
 scp target/aarch64-unknown-linux-gnu/release/pifly pi@<pi-ip>:~/pifly
+scp deploy/pifly.service pi@<pi-ip>:~/pifly.service
 ```
 
 ### Install as a `systemd` Service
 
-On the Raspberry Pi:
+On the Raspberry Pi, from your home directory (`~`):
 
 ```bash
 sudo install -m 0755 ~/pifly /usr/local/bin/pifly
-sudo install -m 0644 deploy/pifly.service /etc/systemd/system/pifly.service
+sudo install -m 0644 ~/pifly.service /etc/systemd/system/pifly.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now pifly
 sudo systemctl status pifly
