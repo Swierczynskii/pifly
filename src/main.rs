@@ -122,7 +122,6 @@ fn configure_tcp_keepalive(stream: &TcpStream) {
 
     let fd = stream.as_raw_fd();
     let set_opt = |level: libc::c_int, name: libc::c_int, val: libc::c_int| {
-        // SAFETY: `fd` is a valid open socket owned by `stream`, and `val` is a valid `c_int`.
         unsafe {
             libc::setsockopt(
                 fd,

@@ -1,13 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# -----------------------------------------------------------------------------
-# rpi-tui.sh — Lightweight terminal UI client for pifly.
-# Connects via an automatic temporary SSH tunnel (or direct URL) and renders
-# live telemetry from /api/stream. Closes cleanly on Ctrl+C so pifly
-# immediately returns to idle.
-# -----------------------------------------------------------------------------
-
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/pifly"
 CONFIG_FILE="${CONFIG_DIR}/tui.env"
 
@@ -184,7 +177,6 @@ save_config() {
   echo "Saved connection settings to ${CONFIG_FILE}" >&2
 }
 
-# Prompt and validate before saving config or opening connections.
 PROMPTED=0
 if [[ -n "$RPI_URL" ]]; then
   validate_url "$RPI_URL"
@@ -291,7 +283,6 @@ SYSTEM_JSON="$(api_curl "${BASE_URL}/api/system" --max-time 5)" \
 jq -e 'type == "object"' >/dev/null <<< "$SYSTEM_JSON" \
   || die "invalid JSON object received from /api/system"
 
-# Single jq program that renders a full ANSI TUI frame from (system, snapshot).
 read -r -d '' JQ_RENDER <<'JQ' || true
 def sanitize_str:
   explode
@@ -364,7 +355,6 @@ def fmt_uptime:
 (sanitize_all) as $snap |
 ($sys | sanitize_all) as $s |
 
-# Header
 (
   c_cyan + "=== " + ($s.board_model // $s.hostname // "Raspberry Pi") + " ===" + c_reset + "\n" +
   c_dim + "Host: " + c_reset + ($s.hostname // "?") +
@@ -383,7 +373,6 @@ def fmt_uptime:
    else "" end) + "\n"
 ),
 
-# CPU
 (
   ($snap.cpu.breakdown // {}) as $bd |
   "\n" + c_blue + "CPU" + c_reset +
@@ -411,7 +400,6 @@ def fmt_uptime:
   )
 ),
 
-# Memory
 (
   ($snap.memory.total_bytes | if . > 0 then . else 1 end) as $mtot |
   ($snap.memory.used_bytes * 100 / $mtot) as $mpct |
@@ -427,7 +415,6 @@ def fmt_uptime:
     ($snap.memory.swap_used_bytes | fmt_bytes) + " / " + ($snap.memory.swap_total_bytes | fmt_bytes)
 ),
 
-# GPU & Temperatures
 (
   "\n" + c_blue + "GPU & Temperatures" + c_reset + "\n" +
   (if $snap.gpu != null then
@@ -457,7 +444,6 @@ def fmt_uptime:
   )
 ),
 
-# Storage & Filesystems
 (
   "\n" + c_blue + "Storage & Filesystems" + c_reset + "\n" +
   (
@@ -488,7 +474,6 @@ def fmt_uptime:
   )
 ),
 
-# Network
 (
   "\n" + c_blue + "Network" + c_reset + "\n" +
   (
@@ -504,7 +489,6 @@ def fmt_uptime:
   )
 ),
 
-# Processes
 (
   "\n" + c_blue + "Top Processes" + c_reset + "\n" +
   c_dim +

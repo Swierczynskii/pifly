@@ -13,8 +13,6 @@ use crate::{log_debug, log_info};
 
 pub const DEFAULT_MAX_LISTENERS: usize = 32;
 
-/// Error returned by [`TelemetryHub::subscribe`] when the hub is at capacity
-/// or shutting down.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TooManyListeners;
 
@@ -26,8 +24,6 @@ impl fmt::Display for TooManyListeners {
 
 impl std::error::Error for TooManyListeners {}
 
-/// A captured snapshot paired with its pre-serialized JSON payload so multiple
-/// streaming clients never serialize the same snapshot twice.
 #[derive(Debug, Clone)]
 pub struct TelemetryFrame {
     pub snapshot: Arc<TelemetrySnapshot>,
@@ -52,11 +48,6 @@ struct HubState {
     latest: Option<(Instant, TelemetryFrame)>,
 }
 
-/// On-demand telemetry hub.
-///
-/// When `active_listeners == 0`, no background timer or collector task runs.
-/// The first streaming subscriber starts a single shared sampler loop; when
-/// the last subscriber drops, the sampler stops immediately.
 pub struct TelemetryHub {
     collector: Mutex<Box<dyn TelemetryCollector>>,
     interval: Duration,
@@ -117,8 +108,6 @@ impl TelemetryHub {
             .is_some()
     }
 
-    /// Signal graceful shutdown: stops the sampler and promptly wakes all
-    /// active streaming subscribers so connections terminate cleanly.
     pub fn shutdown(&self) {
         let mut state = self.state.lock().expect("hub state lock poisoned");
         if state.shutting_down {
@@ -133,19 +122,12 @@ impl TelemetryHub {
         log_info!("telemetry hub shutting down");
     }
 
-    /// Subscribe to the live telemetry stream.
-    ///
-    /// Starts the background sampler if this is the first active listener.
-    /// Dropping the returned [`Subscription`] automatically unsubscribes and
-    /// stops the sampler when the listener count returns to zero.
     pub fn subscribe(self: &Arc<Self>) -> Result<Subscription, TooManyListeners> {
         let mut state = self.state.lock().expect("hub state lock poisoned");
         if state.shutting_down || state.active_listeners >= self.max_listeners {
             return Err(TooManyListeners);
         }
 
-        // Subscribe while holding `state` so `rx` marks the exact current
-        // `state.latest` frame as already seen (zero duplicate initial frame race).
         let rx = self.tx.subscribe();
         let shutdown_rx = self.shutdown_tx.subscribe();
 
@@ -190,17 +172,11 @@ impl TelemetryHub {
         })
     }
 
-    /// Collect static system information on demand.
     pub fn system_info(&self) -> SystemInfo {
         let guard = self.collector.lock().expect("collector lock poisoned");
         guard.collect_system_info()
     }
 
-    /// Return a telemetry frame (snapshot + pre-serialized JSON).
-    ///
-    /// Reuses a fresh cached frame (within `self.interval`) whether produced by
-    /// the background sampler or a recent on-demand call. Otherwise performs a
-    /// single on-demand collection without starting the background sampler.
     pub fn snapshot_frame(&self) -> TelemetryFrame {
         {
             let state = self.state.lock().expect("hub state lock poisoned");
@@ -219,7 +195,6 @@ impl TelemetryHub {
         frame
     }
 
-    /// Return a telemetry snapshot.
     pub fn snapshot(&self) -> Arc<TelemetrySnapshot> {
         self.snapshot_frame().snapshot
     }
@@ -295,7 +270,6 @@ async fn run_sampler(hub: Arc<TelemetryHub>, generation: u64, initial_delay: Dur
     }
 }
 
-/// RAII handle for a live telemetry subscriber.
 pub struct Subscription {
     hub: Arc<TelemetryHub>,
     rx: watch::Receiver<Option<TelemetryFrame>>,
@@ -304,7 +278,6 @@ pub struct Subscription {
 }
 
 impl Subscription {
-    /// Wait for the next telemetry frame (snapshot + pre-serialized JSON).
     pub async fn next_frame(&mut self) -> Option<TelemetryFrame> {
         if *self.shutdown_rx.borrow() {
             return None;
@@ -334,7 +307,6 @@ impl Subscription {
         }
     }
 
-    /// Wait for the next telemetry snapshot.
     pub async fn next(&mut self) -> Option<Arc<TelemetrySnapshot>> {
         self.next_frame().await.map(|f| f.snapshot)
     }

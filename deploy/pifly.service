@@ -12,8 +12,6 @@ Restart=on-failure
 RestartSec=3
 TimeoutStopSec=10
 
-# Minimal privileges: `video` group allows `vcgencmd` (/dev/vchiq) without root.
-# Note: /proc visibility is intentionally preserved for process telemetry.
 DynamicUser=yes
 SupplementaryGroups=video
 NoNewPrivileges=yes

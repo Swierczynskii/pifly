@@ -277,22 +277,17 @@ pub fn parse_diskstats(content: &str) -> BTreeMap<String, DiskCounters> {
     out
 }
 
-/// Returns true for whole physical/virtual block devices (excludes partitions, loop, ram, zram).
 pub fn is_whole_disk(name: &str) -> bool {
     if !is_safe_device_name(name) {
         return false;
     }
     if let Some(rest) = name.strip_prefix("nvme") {
-        // Whole NVMe namespaces look like `nvme0n1`; controllers (`nvme0`) and
-        // partitions (`nvme0n1p1`) are excluded.
         return rest.contains('n') && !rest.contains('p');
     }
     if name.starts_with("mmcblk") {
-        // Whole SD/eMMC cards look like `mmcblk0`; partitions look like `mmcblk0p1`.
         return !name.contains('p') && !name.contains("boot") && !name.contains("rpmb");
     }
     if name.starts_with("sd") || name.starts_with("vd") || name.starts_with("hd") {
-        // Whole disks look like `sda`, `vda`; partitions have trailing digits (`sda1`).
         return name.len() > 2 && !name.ends_with(|c: char| c.is_ascii_digit());
     }
     false
@@ -334,7 +329,6 @@ mod tests {
             unescape_mount_path("/mnt/tab\\011nl\\012bs\\134end"),
             "/mnt/tab\tnl\nbs\\end"
         );
-        // Escaped backslash followed by literal `040` must not collapse into a space.
         assert_eq!(unescape_mount_path("/mnt/\\134040"), "/mnt/\\040");
     }
 

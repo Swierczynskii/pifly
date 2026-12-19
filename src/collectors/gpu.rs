@@ -8,8 +8,6 @@ use crate::collectors::{
 };
 use crate::model::{GpuEngineUsage, GpuMetrics};
 
-/// Minimum interval between `vcgencmd` subprocess invocations (`fork+exec` is
-/// the single most expensive part of 1-second polling on Raspberry Pi).
 const VCGENCMD_POLL_INTERVAL: Duration = Duration::from_secs(10);
 const VCGENCMD_CANDIDATES: &[&str] = &["/usr/bin/vcgencmd", "/opt/vc/bin/vcgencmd"];
 const VCGENCMD_TIMEOUT: Duration = Duration::from_secs(1);
@@ -22,10 +20,8 @@ pub struct GpuCollector {
     v3d_stats_path: Option<PathBuf>,
     probed_drm: bool,
     drm_model: Option<String>,
-    /// Static GPU memory split (`vcgencmd get_mem gpu`), probed once.
     probed_gpu_mem: bool,
     cached_gpu_mem: Option<u64>,
-    /// Cached `vcgencmd` clock, throttle & fallback temperature readings (refreshed every 10s).
     last_vcgencmd_poll: Option<Instant>,
     cached_clock_mhz: Option<f64>,
     cached_throttled: Option<u32>,
@@ -38,15 +34,10 @@ impl GpuCollector {
         Self::default()
     }
 
-    /// True if kernel DRM `v3d` `gpu_stats` is exposed on this host.
     pub fn has_engine_stats(&self) -> bool {
         self.v3d_stats_path.is_some()
     }
 
-    /// Collect GPU metrics and optional Raspberry Pi `vcgencmd get_throttled` bitmask.
-    ///
-    /// Accepts `sysfs_soc_temp` from `ThermalCollector` (`thermal_zone0`) to avoid
-    /// reading `/sys/class/thermal/thermal_zone0/temp` twice per tick.
     pub fn collect(&mut self, sysfs_soc_temp: Option<f32>) -> (Option<GpuMetrics>, Option<u32>) {
         if !self.probed_drm {
             self.probed_drm = true;
@@ -55,7 +46,6 @@ impl GpuCollector {
             self.drm_model = model;
         }
 
-        // Probe static GPU memory split once at startup.
         if !self.probed_gpu_mem {
             self.probed_gpu_mem = true;
             if let Some(raw) = self.run_vcgencmd_checked(&["get_mem", "gpu"]) {
@@ -63,7 +53,6 @@ impl GpuCollector {
             }
         }
 
-        // Refresh slow `vcgencmd` subprocess calls at most every 10 seconds.
         let has_vcgencmd = self.resolve_vcgencmd().is_some();
         let should_poll_vcgencmd = has_vcgencmd
             && self
@@ -79,7 +68,6 @@ impl GpuCollector {
             self.cached_throttled = self
                 .run_vcgencmd_checked(&["get_throttled"])
                 .and_then(|s| parse_vcgencmd_throttled(&s));
-            // Only fall back to `vcgencmd measure_temp` when `thermal_zone0` is absent.
             if sysfs_soc_temp.is_none() {
                 self.cached_vcgencmd_temp = self
                     .run_vcgencmd_checked(&["measure_temp"])
@@ -205,7 +193,6 @@ fn discover_v3d_drm(drm_base: &Path) -> (Option<PathBuf>, Option<String>) {
             .find_map(|l| l.strip_prefix("DRIVER="))
             .map(str::trim);
 
-        // On Raspberry Pi 4/5 kernels, v3d exposes `gpu_stats` under `card*/device/gpu_stats`.
         let device_stats = card_path.join("device/gpu_stats");
         let direct_stats = card_path.join("gpu_stats");
         let stats_path = if device_stats.exists() {
@@ -233,7 +220,6 @@ fn discover_v3d_drm(drm_base: &Path) -> (Option<PathBuf>, Option<String>) {
     (None, None)
 }
 
-/// Parses `temp=48.2'C` -> `48.2`.
 pub fn parse_vcgencmd_temp(raw: &str) -> Option<f32> {
     let rest = raw.trim().strip_prefix("temp=")?;
     let num = rest
@@ -244,14 +230,12 @@ pub fn parse_vcgencmd_temp(raw: &str) -> Option<f32> {
     (temp.is_finite() && (-50.0..=200.0).contains(&temp)).then_some(temp)
 }
 
-/// Parses `frequency(46)=500000000` -> `500.0` (MHz).
 pub fn parse_vcgencmd_clock_mhz(raw: &str) -> Option<f64> {
     let (_, hz_str) = raw.trim().split_once('=')?;
     let hz: u64 = hz_str.trim().parse().ok()?;
     Some(hz as f64 / 1_000_000.0)
 }
 
-/// Parses `gpu=76M` -> `79_691_776` bytes.
 pub fn parse_vcgencmd_mem_bytes(raw: &str) -> Option<u64> {
     let (_, val) = raw.trim().split_once('=')?;
     let val = val.trim();
@@ -266,7 +250,6 @@ pub fn parse_vcgencmd_mem_bytes(raw: &str) -> Option<u64> {
     val.parse::<u64>().ok().filter(|&b| b > 0)
 }
 
-/// Parses `throttled=0x50000` -> `0x50000`.
 pub fn parse_vcgencmd_throttled(raw: &str) -> Option<u32> {
     let (_, val) = raw.trim().split_once('=')?;
     let val = val.trim();
@@ -277,13 +260,6 @@ pub fn parse_vcgencmd_throttled(raw: &str) -> Option<u32> {
     u32::from_str_radix(hex, 16).ok()
 }
 
-/// Parses Raspberry Pi Linux `v3d` `/sys/class/drm/card*/gpu_stats`:
-/// ```text
-/// queue           timestamp       jobs            runtime
-/// bin             1234567890      100             45000000
-/// render          1234567890      100             90000000
-/// ```
-/// Returns a map of queue/engine name -> cumulative runtime in nanoseconds.
 pub fn parse_v3d_gpu_stats(content: &str) -> BTreeMap<String, u64> {
     let mut out = BTreeMap::new();
     for line in content.lines() {

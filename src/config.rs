@@ -55,9 +55,6 @@ impl Config {
         }
     }
 
-    /// Parse CLI arguments (excluding argv[0]) with environment variable fallback.
-    ///
-    /// Precedence: CLI flag > environment variable > built-in default.
     pub fn parse_from<I, F>(args: I, env_fn: F) -> Result<ParseOutcome, String>
     where
         I: IntoIterator,

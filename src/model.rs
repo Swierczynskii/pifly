@@ -50,7 +50,6 @@ pub struct CpuMetrics {
     pub throttled_flags: Option<u32>,
 }
 
-/// Detailed `top`-like CPU time breakdown percentages.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct CpuBreakdown {
     pub user_percent: f32,

@@ -83,7 +83,6 @@ async fn hub_starts_on_first_listener_and_stops_when_last_disconnects() {
         .expect("stream closed unexpectedly");
     assert_eq!(first.timestamp_unix_ms, 1000);
 
-    // Second subscriber shares the same sampler and receives the cached latest immediately.
     let mut sub2 = hub.subscribe().unwrap();
     assert_eq!(hub.active_listeners(), 2);
     let second_initial = timeout(Duration::from_millis(200), sub2.next())
@@ -92,7 +91,6 @@ async fn hub_starts_on_first_listener_and_stops_when_last_disconnects() {
         .expect("stream closed unexpectedly");
     assert_eq!(second_initial.timestamp_unix_ms, first.timestamp_unix_ms);
 
-    // Drop first subscriber — sampler must keep running for sub2.
     drop(sub1);
     assert_eq!(hub.active_listeners(), 1);
     assert!(hub.is_sampler_running());
@@ -103,12 +101,10 @@ async fn hub_starts_on_first_listener_and_stops_when_last_disconnects() {
         .expect("stream closed unexpectedly");
     assert!(next_for_sub2.timestamp_unix_ms > first.timestamp_unix_ms);
 
-    // Drop last subscriber — sampler must stop immediately.
     drop(sub2);
     assert_eq!(hub.active_listeners(), 0);
     assert!(!hub.is_sampler_running());
 
-    // Give any in-flight work a brief moment to settle, then verify zero further ticks.
     sleep(Duration::from_millis(20)).await;
     let count_after_stop = snap_calls.load(Ordering::SeqCst);
     sleep(Duration::from_millis(100)).await;
@@ -121,7 +117,6 @@ async fn rest_endpoints_work_on_demand_without_starting_sampler() {
     let hub = TelemetryHub::new(Box::new(collector), Duration::from_millis(50));
     let app = api::router(Arc::clone(&hub));
 
-    // GET /api/health
     let resp = app
         .clone()
         .oneshot(
@@ -140,7 +135,6 @@ async fn rest_endpoints_work_on_demand_without_starting_sampler() {
     assert!(!health.sampler_running);
     assert_eq!(health.interval_ms, 50);
 
-    // GET /api/system
     let resp = app
         .clone()
         .oneshot(
@@ -157,7 +151,6 @@ async fn rest_endpoints_work_on_demand_without_starting_sampler() {
     assert_eq!(sys.hostname.as_deref(), Some("pi-test"));
     assert_eq!(sys_calls.load(Ordering::SeqCst), 1);
 
-    // GET /api/snapshot (on-demand, must not start background sampler)
     let resp = app
         .oneshot(
             Request::builder()
@@ -174,7 +167,6 @@ async fn rest_endpoints_work_on_demand_without_starting_sampler() {
     assert_eq!(snap_calls.load(Ordering::SeqCst), 1);
     assert!(!hub.is_sampler_running());
 
-    // Wait and ensure no background ticks happened.
     sleep(Duration::from_millis(120)).await;
     assert_eq!(snap_calls.load(Ordering::SeqCst), 1);
 }
@@ -295,7 +287,6 @@ async fn max_listeners_enforced_and_recovers_after_drop() {
     assert_eq!(resp2.status(), StatusCode::OK);
     assert_eq!(hub.active_listeners(), 2);
 
-    // Third listener exceeds limit -> 503 Service Unavailable, count unchanged.
     let resp3 = app
         .clone()
         .oneshot(
@@ -310,7 +301,6 @@ async fn max_listeners_enforced_and_recovers_after_drop() {
     assert_eq!(hub.active_listeners(), 2);
     assert!(matches!(hub.subscribe(), Err(TooManyListeners)));
 
-    // Dropping one active listener frees a slot.
     drop(resp1);
     assert_eq!(hub.active_listeners(), 1);
 
@@ -337,7 +327,6 @@ async fn cors_disabled_by_default_and_opt_in_allowlist_with_security_headers() {
     let (collector, _, _) = CountingCollector::new();
     let hub = TelemetryHub::new(Box::new(collector), Duration::from_millis(50));
 
-    // Default router: no CORS headers, security headers always present.
     let default_app = api::router(Arc::clone(&hub));
     let resp = default_app
         .oneshot(
@@ -364,7 +353,6 @@ async fn cors_disabled_by_default_and_opt_in_allowlist_with_security_headers() {
     );
     assert!(resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
 
-    // Opt-in CORS router: allows exact listed origin and rejects unlisted origin.
     let cors_app = api::router_with_cors(hub, vec!["https://dashboard.local".to_string()]);
 
     let allowed = cors_app
@@ -408,7 +396,6 @@ async fn cors_disabled_by_default_and_opt_in_allowlist_with_security_headers() {
         Some("no-store")
     );
 
-    // Preflight OPTIONS for allowed origin -> 204 No Content.
     let preflight = cors_app
         .clone()
         .oneshot(
@@ -437,7 +424,6 @@ async fn cors_disabled_by_default_and_opt_in_allowlist_with_security_headers() {
         Some("GET, OPTIONS")
     );
 
-    // Disallowed origin gets no CORS headers.
     let disallowed = cors_app
         .oneshot(
             Request::builder()
@@ -475,7 +461,6 @@ async fn websocket_origin_cswsh_protection() {
         builder.body(Body::empty()).unwrap()
     };
 
-    // Cross-origin not in allowlist -> 403 Forbidden.
     let evil = app
         .clone()
         .oneshot(ws_req(Some("https://evil.example")))
@@ -483,7 +468,6 @@ async fn websocket_origin_cswsh_protection() {
         .unwrap();
     assert_eq!(evil.status(), StatusCode::FORBIDDEN);
 
-    // Same-origin (matches Host header) -> passes origin check (not 403).
     let same_origin = app
         .clone()
         .oneshot(ws_req(Some("http://127.0.0.1:9100")))
@@ -491,7 +475,6 @@ async fn websocket_origin_cswsh_protection() {
         .unwrap();
     assert_ne!(same_origin.status(), StatusCode::FORBIDDEN);
 
-    // Allowlisted origin -> passes origin check (not 403).
     let allowlisted = app
         .clone()
         .oneshot(ws_req(Some("https://dashboard.local")))
@@ -499,7 +482,6 @@ async fn websocket_origin_cswsh_protection() {
         .unwrap();
     assert_ne!(allowlisted.status(), StatusCode::FORBIDDEN);
 
-    // Absent Origin (CLI / websocat) -> passes origin check (not 403).
     let cli = app.oneshot(ws_req(None)).await.unwrap();
     assert_ne!(cli.status(), StatusCode::FORBIDDEN);
 }
@@ -527,7 +509,6 @@ async fn on_demand_snapshot_caches_within_interval_without_starting_sampler() {
     assert_eq!(snap_calls.load(Ordering::SeqCst), 1);
     assert!(!hub.is_sampler_running());
 
-    // Immediate second snapshot reuses cached frame without collecting again.
     let resp2 = app
         .clone()
         .oneshot(
@@ -545,7 +526,6 @@ async fn on_demand_snapshot_caches_within_interval_without_starting_sampler() {
     assert_eq!(snap_calls.load(Ordering::SeqCst), 1);
     assert!(!hub.is_sampler_running());
 
-    // After interval elapses, next on-demand request collects a fresh snapshot.
     sleep(Duration::from_millis(230)).await;
     let resp3 = app
         .oneshot(
@@ -590,7 +570,6 @@ async fn graceful_shutdown_promptly_ends_active_sse_stream() {
         .expect("SSE frame error");
     assert!(first.is_data());
 
-    // Trigger graceful shutdown while the SSE stream is waiting on a 10s interval.
     hub.shutdown();
 
     let ended = timeout(Duration::from_millis(200), body.frame())

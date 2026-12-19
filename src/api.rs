@@ -107,7 +107,6 @@ fn match_cors_origin<'a>(allowed: &[String], origin: &'a str) -> Option<&'a str>
 
 fn is_ws_origin_allowed(headers: &HeaderMap, allowed_origins: &[String]) -> bool {
     let Some(origin_val) = headers.get(header::ORIGIN) else {
-        // Non-browser clients (CLI tools, websocat) typically omit Origin.
         return true;
     };
     let Ok(origin) = origin_val.to_str() else {

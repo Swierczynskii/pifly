@@ -11,17 +11,12 @@ use std::time::{Duration, Instant};
 use crate::collectors::read_bounded_string;
 use crate::model::ProcessInfo;
 
-/// Target averaging window for per-process CPU% (matches `top`'s 3s default for
-/// ~0.3% resolution instead of coarse 1.0% jiffy steps).
 const MIN_CPU_WINDOW: Duration = Duration::from_secs(3);
 
-/// Small jitter tolerance so a 1000ms ticker aligns cleanly with a 3000ms process interval.
 const INTERVAL_JITTER_MARGIN: Duration = Duration::from_millis(50);
 
-/// Fallback interval between `/proc/<pid>/fd` scans when kernel `v3d` `gpu_stats` is unavailable.
 const GPU_FD_FALLBACK_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Cap per-process `/proc/<pid>/fd` inspection to avoid stalling on huge `ulimit -n` processes.
 const MAX_INSPECTED_FDS_PER_PROC: usize = 4096;
 
 #[derive(Debug, Clone, Copy)]
@@ -100,12 +95,6 @@ impl ProcessCollector {
         }
     }
 
-    /// Collect top-N processes.
-    ///
-    /// Reuses the cached process list between `refresh_interval` ticks so `/proc`
-    /// is not rescanned every second while core metrics still stream at 1s.
-    /// When `has_v3d_stats` is true and `gpu_active` is false, `/proc/<pid>/fd` scanning
-    /// is skipped completely because the kernel GPU counters confirm zero GPU work.
     pub fn collect(&mut self, has_v3d_stats: bool, gpu_active: bool) -> Vec<ProcessInfo> {
         if self.top_n == 0 {
             return Vec::new();
@@ -133,8 +122,6 @@ impl ProcessCollector {
             self.last_gpu_fd_scan = Some(now);
         }
 
-        // Reuse the previously evicted HashMap while keeping all past window
-        // snapshots available during `scan_proc`.
         let mut next_samples = self
             .spare_map
             .take()
@@ -186,7 +173,6 @@ impl ProcessCollector {
                 continue;
             };
 
-            // Build "<pid>/stat\0" on the stack and open relative to `/proc` dirfd.
             let name_len = name_bytes.len();
             if name_len + 6 > rel_path.len() {
                 continue;
@@ -396,8 +382,6 @@ pub struct ParsedProcStat<'a> {
     pub rss_pages: u64,
 }
 
-/// Zero-allocation parser for `/proc/[pid]/stat`, handling spaces, parentheses,
-/// and arbitrary non-UTF-8 bytes in `comm`.
 pub fn parse_proc_pid_stat(stat_bytes: &[u8]) -> Option<ParsedProcStat<'_>> {
     let open = stat_bytes.iter().position(|&b| b == b'(')?;
     let close = stat_bytes.iter().rposition(|&b| b == b')')?;
@@ -411,8 +395,6 @@ pub fn parse_proc_pid_stat(stat_bytes: &[u8]) -> Option<ParsedProcStat<'_>> {
         .trim_start();
     let mut fields = rest.split_whitespace();
 
-    // Fields after `(comm)`:
-    // 0: state, 11: utime, 12: stime, 17: num_threads, 19: starttime, 21: rss
     let state = fields.next()?;
     let utime = fields.nth(10)?.parse::<u64>().ok()?;
     let stime = fields.next()?.parse::<u64>().ok()?;
@@ -430,8 +412,6 @@ pub fn parse_proc_pid_stat(stat_bytes: &[u8]) -> Option<ParsedProcStat<'_>> {
     })
 }
 
-/// Inspect `/proc/[pid]/fd/*` symlinks and only read `/proc/[pid]/fdinfo/<fd>`
-/// for descriptors pointing to `/dev/dri/*`.
 fn read_proc_gpu_ns(pid: u32, fd_path_buf: &mut String) -> Option<u64> {
     fd_path_buf.clear();
     let _ = write!(fd_path_buf, "/proc/{pid}/fd");
@@ -472,7 +452,6 @@ fn read_proc_gpu_ns(pid: u32, fd_path_buf: &mut String) -> Option<u64> {
     total_gpu_ns
 }
 
-/// Parse a single `/proc/[pid]/fdinfo/<fd>` file for DRM client ID and total engine ns.
 pub fn parse_drm_fdinfo(content: &str) -> Option<(Option<String>, u64)> {
     let mut client_id = None;
     let mut total_ns = 0u64;
@@ -580,13 +559,11 @@ mod tests {
         );
         collector.history.push_back((t0, prev_map));
 
-        // Same PID and same starttime: normal delta calculation.
         let (cpu_same, gpu_same) =
             collector.compute_percentages(t1, 42, 1000, 150, Some(600_000_000));
         assert!((cpu_same - 50.0).abs() < 0.01);
         assert!((gpu_same.unwrap() - 50.0).abs() < 0.01);
 
-        // Same PID but new starttime (PID reused): must not subtract old process ticks.
         let (cpu_reused, gpu_reused) =
             collector.compute_percentages(t1, 42, 2000, 500, Some(900_000_000));
         assert_eq!(cpu_reused, 0.0);

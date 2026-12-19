@@ -45,8 +45,6 @@ impl ThermalCollector {
         self.collect_temperatures_with_soc().0
     }
 
-    /// Collect all temperature sensors and also return `thermal_zone0` (SoC temp)
-    /// when present so `GpuCollector` can reuse it without a duplicate sysfs read.
     pub fn collect_temperatures_with_soc(&mut self) -> (Vec<TemperatureReading>, Option<f32>) {
         let sensors = self.sensors.get_or_insert_with(|| {
             let mut list = discover_thermal_zones(Path::new("/sys/class/thermal"));
@@ -74,8 +72,6 @@ impl ThermalCollector {
         (readings, thermal_zone0_temp)
     }
 
-    /// Populate `temperature_celsius` on discovered storage devices using sysfs/hwmon
-    /// (NVMe / `drivetemp`, no root needed) with optional `smartctl` fallback.
     pub fn enrich_storage_temperatures(&mut self, devices: &mut [StorageDevice]) {
         for dev in devices.iter_mut() {
             let hwmon_path = self
@@ -237,7 +233,6 @@ pub fn parse_millidegrees(raw: &str) -> Option<f32> {
     }
 }
 
-/// Zero-dependency extractor for `smartctl -j` `"temperature": { "current": <num> }`.
 pub fn parse_smartctl_json(json: &str) -> Option<f32> {
     let mut rest = json;
     while let Some(idx) = rest.find("\"temperature\"") {
@@ -350,7 +345,6 @@ mod tests {
         }"#;
         assert_eq!(parse_smartctl_json(fixture), Some(37.0));
 
-        // Whitespace variations, decimal and negative temperatures.
         assert_eq!(
             parse_smartctl_json(
                 r#"{"temperature" : { "power_cycle_min" : 20, "current" : 41.5 }}"#
@@ -362,7 +356,6 @@ mod tests {
             Some(-5.5)
         );
 
-        // Out-of-range values rejected.
         assert_eq!(
             parse_smartctl_json(r#"{"temperature": {"current": 255}}"#),
             None
@@ -380,7 +373,6 @@ mod tests {
             None
         );
 
-        // Missing or malformed inputs rejected.
         assert_eq!(parse_smartctl_json(r#"{"device": {}}"#), None);
         assert_eq!(
             parse_smartctl_json(r#"{"temperature": {"current": null}}"#),
@@ -398,7 +390,6 @@ mod tests {
             parse_smartctl_json(r#"{"temperature": {"current": 37"#),
             None
         );
-        // Must not read `"current"` from a sibling object outside `"temperature"`.
         assert_eq!(
             parse_smartctl_json(r#"{"temperature": {"min": 20}, "other": {"current": 42}}"#),
             None
