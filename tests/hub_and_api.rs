@@ -1,6 +1,6 @@
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -586,6 +586,63 @@ async fn on_demand_snapshot_caches_within_interval_without_starting_sampler() {
     assert_eq!(snap3.timestamp_unix_ms, 2000);
     assert_eq!(snap_calls.load(Ordering::SeqCst), 2);
     assert!(!hub.is_sampler_running());
+}
+
+struct SlowCountingCollector {
+    snapshot_calls: Arc<AtomicUsize>,
+    delay: Duration,
+}
+
+impl TelemetryCollector for SlowCountingCollector {
+    fn collect_system_info(&self) -> SystemInfo {
+        SystemInfo::default()
+    }
+
+    fn collect_snapshot(&mut self) -> TelemetrySnapshot {
+        std::thread::sleep(self.delay);
+        let n = self.snapshot_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        TelemetrySnapshot {
+            timestamp_unix_ms: n as u64 * 1000,
+            ..TelemetrySnapshot::default()
+        }
+    }
+}
+
+#[test]
+fn concurrent_snapshot_frame_coalesces_after_cache_expiry() {
+    let snapshot_calls = Arc::new(AtomicUsize::new(0));
+    let hub = TelemetryHub::new(
+        Box::new(SlowCountingCollector {
+            snapshot_calls: Arc::clone(&snapshot_calls),
+            delay: Duration::from_millis(80),
+        }),
+        Duration::from_millis(100),
+    );
+
+    let first = hub.snapshot_frame();
+    assert_eq!(first.snapshot.timestamp_unix_ms, 1000);
+    assert_eq!(snapshot_calls.load(Ordering::SeqCst), 1);
+
+    std::thread::sleep(Duration::from_millis(120));
+
+    let threads = 8;
+    let barrier = Barrier::new(threads);
+    let frames: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    hub.snapshot_frame()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    assert_eq!(snapshot_calls.load(Ordering::SeqCst), 2);
+    for frame in &frames {
+        assert_eq!(frame.snapshot.timestamp_unix_ms, 2000);
+    }
 }
 
 #[tokio::test]

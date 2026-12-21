@@ -178,21 +178,30 @@ impl TelemetryHub {
     }
 
     pub fn snapshot_frame(&self) -> TelemetryFrame {
-        {
-            let state = self.state.lock().expect("hub state lock poisoned");
-            if let Some((captured_at, frame)) = &state.latest
-                && captured_at.elapsed() <= self.interval
-            {
-                return frame.clone();
-            }
+        if let Some(frame) = self.fresh_frame() {
+            return frame;
         }
 
-        let frame = self.collect_frame();
+        let mut guard = self.collector.lock().expect("collector lock poisoned");
+        if let Some(frame) = self.fresh_frame() {
+            return frame;
+        }
+        let frame = TelemetryFrame::from_snapshot(guard.collect_snapshot());
         {
             let mut state = self.state.lock().expect("hub state lock poisoned");
             state.latest = Some((Instant::now(), frame.clone()));
         }
         frame
+    }
+
+    fn fresh_frame(&self) -> Option<TelemetryFrame> {
+        let state = self.state.lock().expect("hub state lock poisoned");
+        let (captured_at, frame) = state.latest.as_ref()?;
+        if captured_at.elapsed() <= self.interval {
+            Some(frame.clone())
+        } else {
+            None
+        }
     }
 
     pub fn snapshot(&self) -> Arc<TelemetrySnapshot> {

@@ -146,6 +146,7 @@ fn configure_tcp_keepalive(stream: &TcpStream) {
     set_opt(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 15);
     set_opt(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 5);
     set_opt(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3);
+    set_opt(libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, 30_000);
 }
 
 #[cfg(not(target_os = "linux"))]
