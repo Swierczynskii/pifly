@@ -19,6 +19,7 @@ Options:
       --enable-smartctl[=<BOOL>]       Enable smartctl fallback for disk temps [env: PIFLY_ENABLE_SMARTCTL]
       --max-listeners <N>              Max concurrent streaming listeners (1..=1024) [env: PIFLY_MAX_LISTENERS] [default: 32]
       --cors-origin <ORIGIN>           Allowed CORS origin (repeatable or comma-separated) [env: PIFLY_CORS_ORIGIN]
+      --allowed-host <HOST>            Allowed Host header hostname or host:port (repeatable or comma-separated) [env: PIFLY_ALLOWED_HOST]
   -h, --help                           Print help
   -V, --version                        Print version
 ";
@@ -32,6 +33,7 @@ pub struct Config {
     pub enable_smartctl: bool,
     pub max_listeners: usize,
     pub cors_origins: Vec<String>,
+    pub allowed_hosts: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +70,7 @@ impl Config {
         let mut cli_enable_smartctl: Option<bool> = None;
         let mut cli_max_listeners: Option<usize> = None;
         let mut cli_cors_origins: Option<Vec<String>> = None;
+        let mut cli_allowed_hosts: Option<Vec<String>> = None;
 
         let mut iter = args.into_iter();
         while let Some(raw_arg) = iter.next() {
@@ -119,7 +122,12 @@ impl Config {
                 "--cors-origin" => {
                     let val = next_val(flag, inline_val, &mut iter)?;
                     let list = cli_cors_origins.get_or_insert_with(Vec::new);
-                    extend_origins(list, &val);
+                    extend_list(list, &val);
+                }
+                "--allowed-host" => {
+                    let val = next_val(flag, inline_val, &mut iter)?;
+                    let list = cli_allowed_hosts.get_or_insert_with(Vec::new);
+                    extend_list(list, &val);
                 }
                 _ => return Err(format!("unknown argument: {arg}")),
             }
@@ -178,11 +186,30 @@ impl Config {
             None => {
                 let mut list = Vec::new();
                 if let Some(v) = env_non_empty(&env_fn, "PIFLY_CORS_ORIGIN") {
-                    extend_origins(&mut list, &v);
+                    extend_list(&mut list, &v);
                 }
                 list
             }
         };
+
+        let allowed_hosts = match cli_allowed_hosts {
+            Some(v) => v,
+            None => {
+                let mut list = Vec::new();
+                if let Some(v) = env_non_empty(&env_fn, "PIFLY_ALLOWED_HOST") {
+                    extend_list(&mut list, &v);
+                }
+                list
+            }
+        };
+
+        for host in &allowed_hosts {
+            if !crate::api::is_valid_host_entry(host) {
+                return Err(format!(
+                    "invalid --allowed-host value '{host}': expected hostname or host:port"
+                ));
+            }
+        }
 
         Ok(ParseOutcome::Run(Config {
             bind,
@@ -192,6 +219,7 @@ impl Config {
             enable_smartctl,
             max_listeners,
             cors_origins,
+            allowed_hosts,
         }))
     }
 
@@ -268,7 +296,7 @@ fn parse_bool(name: &str, raw: &str) -> Result<bool, String> {
     }
 }
 
-fn extend_origins(dest: &mut Vec<String>, raw: &str) {
+fn extend_list(dest: &mut Vec<String>, raw: &str) {
     for part in raw.split(',') {
         let trimmed = part.trim();
         if !trimmed.is_empty() {
@@ -287,10 +315,7 @@ mod tests {
     }
 
     fn run_cfg(args: &[&str], env: &[(&str, &str)]) -> Config {
-        let map: HashMap<&str, String> = env
-            .iter()
-            .map(|(k, v)| (*k, (*v).to_string()))
-            .collect();
+        let map: HashMap<&str, String> = env.iter().map(|(k, v)| (*k, (*v).to_string())).collect();
         match Config::parse_from(args, |k| map.get(k).cloned()).expect("expected valid config") {
             ParseOutcome::Run(cfg) => cfg,
             ParseOutcome::ExitOk(msg) => panic!("unexpected ExitOk: {msg}"),
@@ -307,6 +332,7 @@ mod tests {
         assert!(!cfg.enable_smartctl);
         assert_eq!(cfg.max_listeners, 32);
         assert!(cfg.cors_origins.is_empty());
+        assert!(cfg.allowed_hosts.is_empty());
     }
 
     #[test]
@@ -324,6 +350,9 @@ mod tests {
                 "--cors-origin",
                 "http://localhost:5173",
                 "--cors-origin=https://pi.local, https://dash.local",
+                "--allowed-host",
+                "pi.local",
+                "--allowed-host=monitor.example.com, proxy.example.com:8443",
             ],
             &[],
         );
@@ -341,6 +370,14 @@ mod tests {
                 "https://dash.local".to_string(),
             ]
         );
+        assert_eq!(
+            cfg.allowed_hosts,
+            vec![
+                "pi.local".to_string(),
+                "monitor.example.com".to_string(),
+                "proxy.example.com:8443".to_string(),
+            ]
+        );
     }
 
     #[test]
@@ -352,11 +389,18 @@ mod tests {
             ("PIFLY_TOP_PROCESSES", "40"),
             ("PIFLY_ENABLE_SMARTCTL", "yes"),
             ("PIFLY_MAX_LISTENERS", "16"),
-            ("PIFLY_CORS_ORIGIN", " https://a.example , https://b.example "),
+            (
+                "PIFLY_CORS_ORIGIN",
+                " https://a.example , https://b.example ",
+            ),
+            ("PIFLY_ALLOWED_HOST", " pi.lan , proxy.lan:8443 "),
         ];
 
         let from_env = run_cfg(&[], &env);
-        assert_eq!(from_env.bind, "127.0.0.1:9111".parse::<SocketAddr>().unwrap());
+        assert_eq!(
+            from_env.bind,
+            "127.0.0.1:9111".parse::<SocketAddr>().unwrap()
+        );
         assert_eq!(from_env.interval_ms, 2000);
         assert_eq!(from_env.process_interval_ms, 4000);
         assert_eq!(from_env.top_processes, 40);
@@ -364,7 +408,14 @@ mod tests {
         assert_eq!(from_env.max_listeners, 16);
         assert_eq!(
             from_env.cors_origins,
-            vec!["https://a.example".to_string(), "https://b.example".to_string()]
+            vec![
+                "https://a.example".to_string(),
+                "https://b.example".to_string()
+            ]
+        );
+        assert_eq!(
+            from_env.allowed_hosts,
+            vec!["pi.lan".to_string(), "proxy.lan:8443".to_string()]
         );
 
         let cli_wins = run_cfg(
@@ -375,13 +426,19 @@ mod tests {
                 "8",
                 "--cors-origin",
                 "https://cli.example",
+                "--allowed-host",
+                "cli.lan",
             ],
             &env,
         );
         assert_eq!(cli_wins.interval_ms, 250);
         assert!(!cli_wins.enable_smartctl);
         assert_eq!(cli_wins.max_listeners, 8);
-        assert_eq!(cli_wins.cors_origins, vec!["https://cli.example".to_string()]);
+        assert_eq!(
+            cli_wins.cors_origins,
+            vec!["https://cli.example".to_string()]
+        );
+        assert_eq!(cli_wins.allowed_hosts, vec!["cli.lan".to_string()]);
     }
 
     #[test]
@@ -410,6 +467,24 @@ mod tests {
         assert!(Config::parse_from(["--max-listeners", "1025"], no_env).is_err());
         assert!(Config::parse_from(["--unknown-flag"], no_env).is_err());
         assert!(Config::parse_from(["--bind"], no_env).is_err());
+        assert!(Config::parse_from(["--allowed-host", "https://pi.example.com"], no_env).is_err());
+        assert!(Config::parse_from(["--allowed-host", "pi.example.com:0"], no_env).is_err());
+        assert!(Config::parse_from(["--allowed-host", "pi.example.com:abc"], no_env).is_err());
+        assert!(Config::parse_from(["--allowed-host", "[not-ipv6]"], no_env).is_err());
+        assert!(
+            Config::parse_from::<[&str; 0], _>([], |k| {
+                (k == "PIFLY_ALLOWED_HOST").then(|| "https://bad.example".to_string())
+            })
+            .is_err()
+        );
+        let ipv6_cfg = run_cfg(&["--allowed-host", "[2001:db8::1],[2001:db8::2]:8443"], &[]);
+        assert_eq!(
+            ipv6_cfg.allowed_hosts,
+            vec![
+                "[2001:db8::1]".to_string(),
+                "[2001:db8::2]:8443".to_string()
+            ]
+        );
     }
 
     #[test]

@@ -1,16 +1,17 @@
 use std::convert::Infallible;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequestParts, RawQuery, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::Router;
 use serde::Serialize;
 
 use crate::hub::{Subscription, TelemetryHub};
@@ -20,20 +21,71 @@ use crate::model::HealthResponse;
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostPattern<'a> {
+    Name(&'a str),
+    V6(Ipv6Addr),
+}
+
+#[derive(Clone)]
+enum HostRuleTarget {
+    Name(String),
+    V6(Ipv6Addr),
+}
+
+#[derive(Clone)]
+struct HostRule {
+    target: HostRuleTarget,
+    port: Option<u16>,
+}
+
+impl HostRule {
+    fn matches(&self, host: HostPattern<'_>, port: Option<u16>) -> bool {
+        let host_matches = match (&self.target, host) {
+            (HostRuleTarget::Name(expected), HostPattern::Name(actual)) => {
+                expected.eq_ignore_ascii_case(actual)
+            }
+            (HostRuleTarget::V6(expected), HostPattern::V6(actual)) => *expected == actual,
+            _ => false,
+        };
+        host_matches
+            && match self.port {
+                Some(required) => port == Some(required),
+                None => true,
+            }
+    }
+}
+
 #[derive(Clone)]
 struct ApiState {
     hub: Arc<TelemetryHub>,
     allowed_origins: Arc<[String]>,
+    host_rules: Arc<[HostRule]>,
 }
 
 pub fn router(hub: Arc<TelemetryHub>) -> Router {
-    router_with_cors(hub, Vec::new())
+    router_with_security(hub, Vec::new(), IpAddr::V4(Ipv4Addr::LOCALHOST), Vec::new())
 }
 
 pub fn router_with_cors(hub: Arc<TelemetryHub>, allowed_origins: Vec<String>) -> Router {
+    router_with_security(
+        hub,
+        allowed_origins,
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        Vec::new(),
+    )
+}
+
+pub fn router_with_security(
+    hub: Arc<TelemetryHub>,
+    allowed_origins: Vec<String>,
+    bind_ip: IpAddr,
+    allowed_hosts: Vec<String>,
+) -> Router {
     let state = ApiState {
         hub,
         allowed_origins: Arc::from(allowed_origins),
+        host_rules: Arc::from(build_host_rules(bind_ip, &allowed_hosts)),
     };
 
     Router::new()
@@ -50,11 +102,137 @@ pub fn router_with_cors(hub: Arc<TelemetryHub>, allowed_origins: Vec<String>) ->
         .with_state(state)
 }
 
+fn build_host_rules(bind_ip: IpAddr, allowed_hosts: &[String]) -> Vec<HostRule> {
+    let mut rules = Vec::with_capacity(4 + allowed_hosts.len());
+    for host in ["localhost", "127.0.0.1"] {
+        rules.push(HostRule {
+            target: HostRuleTarget::Name(host.to_string()),
+            port: None,
+        });
+    }
+    rules.push(HostRule {
+        target: HostRuleTarget::V6(Ipv6Addr::LOCALHOST),
+        port: None,
+    });
+    if !bind_ip.is_unspecified() && !bind_ip.is_loopback() {
+        let target = match bind_ip {
+            IpAddr::V4(ip) => HostRuleTarget::Name(ip.to_string()),
+            IpAddr::V6(ip) => HostRuleTarget::V6(ip),
+        };
+        rules.push(HostRule { target, port: None });
+    }
+    for raw in allowed_hosts {
+        if let Some((host, port)) = parse_host_header(raw.trim()) {
+            let target = match host {
+                HostPattern::Name(name) => HostRuleTarget::Name(name.to_string()),
+                HostPattern::V6(ip) => HostRuleTarget::V6(ip),
+            };
+            rules.push(HostRule { target, port });
+        }
+    }
+    rules
+}
+
+pub(crate) fn is_valid_host_entry(raw: &str) -> bool {
+    parse_host_header(raw.trim()).is_some()
+}
+
+fn parse_port(raw: &str) -> Option<u16> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port = raw.parse::<u16>().ok()?;
+    (port != 0).then_some(port)
+}
+
+fn parse_host_header(raw: &str) -> Option<(HostPattern<'_>, Option<u16>)> {
+    if raw.is_empty() || raw.bytes().any(|b| b <= b' ' || b == 0x7f) {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let inner = &rest[..close];
+        let ip = inner.parse::<Ipv6Addr>().ok()?;
+        let after = &rest[close + 1..];
+        let port = if after.is_empty() {
+            None
+        } else {
+            Some(parse_port(after.strip_prefix(':')?)?)
+        };
+        return Some((HostPattern::V6(ip), port));
+    }
+    if raw.contains('[') || raw.contains(']') {
+        return None;
+    }
+    let mut parts = raw.split(':');
+    let host = parts.next()?;
+    let port_str = parts.next();
+    if parts.next().is_some() || host.is_empty() {
+        return None;
+    }
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    if host.starts_with('.') || host.contains("..") {
+        return None;
+    }
+    let port = match port_str {
+        Some(p) => Some(parse_port(p)?),
+        None => None,
+    };
+    Some((HostPattern::Name(host), port))
+}
+
+fn validate_host(headers: &HeaderMap, rules: &[HostRule]) -> Result<(), StatusCode> {
+    let mut host_headers = headers.get_all(header::HOST).iter();
+    let first = host_headers.next().ok_or(StatusCode::BAD_REQUEST)?;
+    if host_headers.next().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let raw = first.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
+    let (host, port) = parse_host_header(raw).ok_or(StatusCode::BAD_REQUEST)?;
+    if rules.iter().any(|rule| rule.matches(host, port)) {
+        Ok(())
+    } else {
+        Err(StatusCode::FORBIDDEN)
+    }
+}
+
+fn apply_security_headers(headers: &mut HeaderMap) {
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+}
+
+fn reject_with_security_headers(status: StatusCode) -> Response {
+    let mut resp = status.into_response();
+    apply_security_headers(resp.headers_mut());
+    resp
+}
+
 async fn security_and_cors_middleware(
     State(state): State<ApiState>,
     req: Request,
     next: Next,
 ) -> Response {
+    if let Err(status) = validate_host(req.headers(), &state.host_rules) {
+        return reject_with_security_headers(status);
+    }
+
+    let path = req.uri().path();
+    if matches!(
+        path,
+        "/api/ws" | "/api/stream" | "/api/snapshot" | "/api/processes"
+    ) && !is_origin_allowed(req.headers(), &state.allowed_origins)
+    {
+        return reject_with_security_headers(StatusCode::FORBIDDEN);
+    }
+
     let matched_origin = req
         .headers()
         .get(header::ORIGIN)
@@ -75,18 +253,15 @@ async fn security_and_cors_middleware(
         next.run(req).await
     };
 
-    let headers = resp.headers_mut();
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    apply_security_headers(resp.headers_mut());
 
     if let Some(origin) = matched_origin
         && let Ok(val) = HeaderValue::from_str(&origin)
     {
-        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
-        headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+        resp.headers_mut()
+            .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+        resp.headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("Origin"));
     }
 
     resp
@@ -105,7 +280,7 @@ fn match_cors_origin<'a>(allowed: &[String], origin: &'a str) -> Option<&'a str>
     None
 }
 
-fn is_ws_origin_allowed(headers: &HeaderMap, allowed_origins: &[String]) -> bool {
+fn is_origin_allowed(headers: &HeaderMap, allowed_origins: &[String]) -> bool {
     let Some(origin_val) = headers.get(header::ORIGIN) else {
         return true;
     };
@@ -234,10 +409,6 @@ async fn processes(State(state): State<ApiState>, RawQuery(raw_query): RawQuery)
 
 async fn ws_handler(State(state): State<ApiState>, req: Request) -> Response {
     let (mut parts, _body) = req.into_parts();
-
-    if !is_ws_origin_allowed(&parts.headers, &state.allowed_origins) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
 
     let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
         Ok(ws) => ws,

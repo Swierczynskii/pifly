@@ -1,9 +1,10 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::http::{header, Method, Request, StatusCode};
+use axum::http::{Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
 use tokio::time::{sleep, timeout};
 use tower::ServiceExt;
@@ -52,6 +53,26 @@ impl TelemetryCollector for CountingCollector {
             ..TelemetrySnapshot::default()
         }
     }
+}
+
+async fn request_status(
+    app: &axum::Router,
+    uri: &str,
+    host: Option<&str>,
+    origin: Option<&str>,
+) -> StatusCode {
+    let mut builder = Request::builder().uri(uri);
+    if let Some(host) = host {
+        builder = builder.header(header::HOST, host);
+    }
+    if let Some(origin) = origin {
+        builder = builder.header(header::ORIGIN, origin);
+    }
+    app.clone()
+        .oneshot(builder.body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+        .status()
 }
 
 #[tokio::test]
@@ -122,6 +143,7 @@ async fn rest_endpoints_work_on_demand_without_starting_sampler() {
         .oneshot(
             Request::builder()
                 .uri("/api/health")
+                .header(header::HOST, "127.0.0.1:9100")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -140,6 +162,7 @@ async fn rest_endpoints_work_on_demand_without_starting_sampler() {
         .oneshot(
             Request::builder()
                 .uri("/api/system")
+                .header(header::HOST, "127.0.0.1:9100")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -155,6 +178,7 @@ async fn rest_endpoints_work_on_demand_without_starting_sampler() {
         .oneshot(
             Request::builder()
                 .uri("/api/snapshot")
+                .header(header::HOST, "127.0.0.1:9100")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -181,6 +205,7 @@ async fn sse_stream_emits_telemetry_and_stops_when_dropped() {
         .oneshot(
             Request::builder()
                 .uri("/api/stream")
+                .header(header::HOST, "127.0.0.1:9100")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -224,6 +249,7 @@ async fn live_linux_collector_and_processes_endpoint_work_without_root() {
         .oneshot(
             Request::builder()
                 .uri("/api/system")
+                .header(header::HOST, "127.0.0.1:9100")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -239,6 +265,7 @@ async fn live_linux_collector_and_processes_endpoint_work_without_root() {
         .oneshot(
             Request::builder()
                 .uri("/api/processes?sort=mem&limit=5")
+                .header(header::HOST, "127.0.0.1:9100")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -266,6 +293,7 @@ async fn max_listeners_enforced_and_recovers_after_drop() {
         .oneshot(
             Request::builder()
                 .uri("/api/stream")
+                .header(header::HOST, "127.0.0.1:9100")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -279,6 +307,7 @@ async fn max_listeners_enforced_and_recovers_after_drop() {
         .oneshot(
             Request::builder()
                 .uri("/api/stream")
+                .header(header::HOST, "127.0.0.1:9100")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -292,6 +321,7 @@ async fn max_listeners_enforced_and_recovers_after_drop() {
         .oneshot(
             Request::builder()
                 .uri("/api/stream")
+                .header(header::HOST, "127.0.0.1:9100")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -308,6 +338,7 @@ async fn max_listeners_enforced_and_recovers_after_drop() {
         .oneshot(
             Request::builder()
                 .uri("/api/stream")
+                .header(header::HOST, "127.0.0.1:9100")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -332,6 +363,7 @@ async fn cors_disabled_by_default_and_opt_in_allowlist_with_security_headers() {
         .oneshot(
             Request::builder()
                 .uri("/api/health")
+                .header(header::HOST, "127.0.0.1:9100")
                 .header(header::ORIGIN, "https://dashboard.local")
                 .body(Body::empty())
                 .unwrap(),
@@ -351,7 +383,11 @@ async fn cors_disabled_by_default_and_opt_in_allowlist_with_security_headers() {
             .and_then(|v| v.to_str().ok()),
         Some("no-store")
     );
-    assert!(resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+    assert!(
+        resp.headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none()
+    );
 
     let cors_app = api::router_with_cors(hub, vec!["https://dashboard.local".to_string()]);
 
@@ -360,6 +396,7 @@ async fn cors_disabled_by_default_and_opt_in_allowlist_with_security_headers() {
         .oneshot(
             Request::builder()
                 .uri("/api/health")
+                .header(header::HOST, "127.0.0.1:9100")
                 .header(header::ORIGIN, "https://dashboard.local")
                 .body(Body::empty())
                 .unwrap(),
@@ -402,6 +439,7 @@ async fn cors_disabled_by_default_and_opt_in_allowlist_with_security_headers() {
             Request::builder()
                 .method(Method::OPTIONS)
                 .uri("/api/health")
+                .header(header::HOST, "127.0.0.1:9100")
                 .header(header::ORIGIN, "https://dashboard.local")
                 .body(Body::empty())
                 .unwrap(),
@@ -428,6 +466,7 @@ async fn cors_disabled_by_default_and_opt_in_allowlist_with_security_headers() {
         .oneshot(
             Request::builder()
                 .uri("/api/health")
+                .header(header::HOST, "127.0.0.1:9100")
                 .header(header::ORIGIN, "https://evil.example")
                 .body(Body::empty())
                 .unwrap(),
@@ -435,10 +474,12 @@ async fn cors_disabled_by_default_and_opt_in_allowlist_with_security_headers() {
         .await
         .unwrap();
     assert_eq!(disallowed.status(), StatusCode::OK);
-    assert!(disallowed
-        .headers()
-        .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-        .is_none());
+    assert!(
+        disallowed
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -497,6 +538,7 @@ async fn on_demand_snapshot_caches_within_interval_without_starting_sampler() {
         .oneshot(
             Request::builder()
                 .uri("/api/snapshot")
+                .header(header::HOST, "127.0.0.1:9100")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -514,6 +556,7 @@ async fn on_demand_snapshot_caches_within_interval_without_starting_sampler() {
         .oneshot(
             Request::builder()
                 .uri("/api/snapshot")
+                .header(header::HOST, "127.0.0.1:9100")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -531,6 +574,7 @@ async fn on_demand_snapshot_caches_within_interval_without_starting_sampler() {
         .oneshot(
             Request::builder()
                 .uri("/api/snapshot")
+                .header(header::HOST, "127.0.0.1:9100")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -554,6 +598,7 @@ async fn graceful_shutdown_promptly_ends_active_sse_stream() {
         .oneshot(
             Request::builder()
                 .uri("/api/stream")
+                .header(header::HOST, "127.0.0.1:9100")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -575,10 +620,216 @@ async fn graceful_shutdown_promptly_ends_active_sse_stream() {
     let ended = timeout(Duration::from_millis(200), body.frame())
         .await
         .expect("SSE stream did not terminate promptly after hub.shutdown()");
-    assert!(ended.is_none(), "expected SSE stream to close after shutdown");
+    assert!(
+        ended.is_none(),
+        "expected SSE stream to close after shutdown"
+    );
 
     drop(body);
     assert_eq!(hub.active_listeners(), 0);
     assert!(!hub.is_sampler_running());
     assert!(matches!(hub.subscribe(), Err(TooManyListeners)));
+}
+
+#[tokio::test]
+async fn host_header_validation_allows_loopback_bind_and_allowed_hosts() {
+    let (collector, _, _) = CountingCollector::new();
+    let hub = TelemetryHub::new(Box::new(collector), Duration::from_millis(50));
+    let app = api::router_with_security(
+        Arc::clone(&hub),
+        Vec::new(),
+        "192.168.1.50".parse::<IpAddr>().unwrap(),
+        vec![
+            "pi.example.com".to_string(),
+            "proxy.example.com:8443".to_string(),
+            "[2001:0db8::1]".to_string(),
+        ],
+    );
+
+    assert_eq!(
+        request_status(&app, "/api/health", None, None).await,
+        StatusCode::BAD_REQUEST
+    );
+    let duplicate_host = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/health")
+                .header(header::HOST, "127.0.0.1:9100")
+                .header(header::HOST, "evil.example:9100")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(duplicate_host.status(), StatusCode::BAD_REQUEST);
+
+    for malformed in [
+        "",
+        "bad host",
+        "localhost:abc",
+        "localhost:0",
+        "localhost:70000",
+        "[::1",
+        "[not-ipv6]",
+        "http://localhost",
+    ] {
+        assert_eq!(
+            request_status(&app, "/api/health", Some(malformed), None).await,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for malformed Host '{malformed}'"
+        );
+    }
+
+    for forbidden in [
+        "evil.example:9100",
+        "192.168.1.51:9100",
+        "pi.example.com.evil.com",
+        "proxy.example.com:9101",
+        "proxy.example.com",
+        "[2001:db8::2]",
+    ] {
+        assert_eq!(
+            request_status(&app, "/api/health", Some(forbidden), None).await,
+            StatusCode::FORBIDDEN,
+            "expected 403 for disallowed Host '{forbidden}'"
+        );
+    }
+
+    for allowed in [
+        "127.0.0.1:9100",
+        "localhost",
+        "localhost:9100",
+        "LOCALHOST:9100",
+        "[::1]:9100",
+        "[::1]",
+        "[0:0:0:0:0:0:0:1]:9100",
+        "192.168.1.50:9100",
+        "192.168.1.50",
+        "pi.example.com",
+        "pi.example.com:1234",
+        "proxy.example.com:8443",
+        "[2001:db8::1]",
+        "[2001:0db8:0:0:0:0:0:1]:9100",
+    ] {
+        assert_eq!(
+            request_status(&app, "/api/health", Some(allowed), None).await,
+            StatusCode::OK,
+            "expected 200 for allowed Host '{allowed}'"
+        );
+    }
+
+    let wildcard_app = api::router_with_security(
+        Arc::clone(&hub),
+        Vec::new(),
+        "0.0.0.0".parse::<IpAddr>().unwrap(),
+        Vec::new(),
+    );
+    assert_eq!(
+        request_status(&wildcard_app, "/api/health", Some("0.0.0.0:9100"), None).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request_status(&wildcard_app, "/api/health", Some("127.0.0.1:9100"), None).await,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn stream_and_data_endpoints_reject_disallowed_origins() {
+    let (collector, snap_calls, _) = CountingCollector::new();
+    let hub = TelemetryHub::new(Box::new(collector), Duration::from_millis(30));
+    let app = api::router_with_cors(
+        Arc::clone(&hub),
+        vec!["https://dashboard.local".to_string()],
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/stream")
+                .header(header::HOST, "127.0.0.1:9100")
+                .header(header::ORIGIN, "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(hub.active_listeners(), 0);
+    assert!(!hub.is_sampler_running());
+    sleep(Duration::from_millis(80)).await;
+    assert_eq!(snap_calls.load(Ordering::SeqCst), 0);
+    assert!(!hub.is_sampler_running());
+
+    for path in ["/api/snapshot", "/api/processes"] {
+        assert_eq!(
+            request_status(
+                &app,
+                path,
+                Some("127.0.0.1:9100"),
+                Some("https://evil.example")
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            request_status(&app, path, Some("127.0.0.1:9100"), Some("null")).await,
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(snap_calls.load(Ordering::SeqCst), 0);
+
+    for path in ["/api/snapshot", "/api/processes"] {
+        assert_eq!(
+            request_status(
+                &app,
+                path,
+                Some("127.0.0.1:9100"),
+                Some("http://127.0.0.1:9100")
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            request_status(
+                &app,
+                path,
+                Some("127.0.0.1:9100"),
+                Some("https://dashboard.local")
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            request_status(&app, path, Some("127.0.0.1:9100"), None).await,
+            StatusCode::OK
+        );
+    }
+
+    for origin in [
+        Some("http://127.0.0.1:9100"),
+        Some("https://dashboard.local"),
+        None,
+    ] {
+        let resp = app
+            .clone()
+            .oneshot({
+                let mut builder = Request::builder()
+                    .uri("/api/stream")
+                    .header(header::HOST, "127.0.0.1:9100");
+                if let Some(origin) = origin {
+                    builder = builder.header(header::ORIGIN, origin);
+                }
+                builder.body(Body::empty()).unwrap()
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(hub.active_listeners(), 1);
+        drop(resp);
+        assert_eq!(hub.active_listeners(), 0);
+        assert!(!hub.is_sampler_running());
+    }
 }

@@ -93,7 +93,8 @@ All options can be passed as CLI flags or environment variables:
 | `--process-interval-ms` | `PIFLY_PROCESS_INTERVAL_MS` | `3000` | Interval between `/proc` process table rescans (`100..=60000` ms) |
 | `--top-processes` | `PIFLY_TOP_PROCESSES` | `15` | Max top processes included (`0` disables `/proc` scan) |
 | `--max-listeners` | `PIFLY_MAX_LISTENERS` | `32` | Max concurrent streaming (`/api/ws`, `/api/stream`) clients (`1..=1024`) |
-| `--cors-origin` | `PIFLY_CORS_ORIGIN` | *(none)* | Allowed cross-origin URL (disabled unless explicitly allowlisted) |
+| `--cors-origin` | `PIFLY_CORS_ORIGIN` | *(none)* | Allowed cross-origin URL (disabled unless explicitly allowlisted; `*` disables origin isolation and logs a warning) |
+| `--allowed-host` | `PIFLY_ALLOWED_HOST` | *(none)* | Additional allowed `Host` header hostname or `host:port` for reverse-proxy setups (repeatable or comma-separated) |
 | `--enable-smartctl` | `PIFLY_ENABLE_SMARTCTL` | `false` | Optional `smartctl` fallback for SATA/USB drive temperatures (cached 30s) |
 | — | `RUST_LOG` | `info` | Log level (`error`, `warn`, `info`, `debug`) |
 
@@ -108,7 +109,8 @@ All options can be passed as CLI flags or environment variables:
 ## Security
 
 - **Localhost-only by default:** `pifly` serves unauthenticated HTTP and binds to `127.0.0.1:9100` by default. For remote monitoring, prefer `scripts/rpi-tui.sh` over SSH or put `pifly` behind an authenticated HTTPS reverse proxy or VPN rather than exposing it directly on the network.
-- **CORS & WebSocket Origin checks:** Cross-origin CORS headers are disabled by default unless `--cors-origin` / `PIFLY_CORS_ORIGIN` is explicitly configured. WebSocket upgrade requests (`/api/ws`) validate the `Origin` header against the request `Host` or the allowlisted `--cors-origin`.
+- **Host & Origin validation:** Every request validates the `Host` header against loopback names (`localhost`, `127.0.0.1`, `[::1]`), the configured `--bind` IP, and optional `--allowed-host` entries, blocking DNS rebinding. Streaming and data endpoints (`/api/ws`, `/api/stream`, `/api/snapshot`, `/api/processes`) also reject cross-site `Origin` headers unless they match the request `Host` or `--cors-origin`.
+- **CORS:** Cross-origin CORS headers are disabled by default unless `--cors-origin` / `PIFLY_CORS_ORIGIN` is explicitly configured. Using `*` logs a startup warning because it disables browser origin isolation.
 - **Tight `systemd` sandboxing:** `deploy/pifly.service` runs under `DynamicUser=yes` with no capabilities, restricted syscalls, and `DevicePolicy=closed` (allowing only `/dev/vchiq rw` via the `video` group for `vcgencmd`).
 - **Using `--enable-smartctl` under `systemd`:** Prefer loading the kernel `drivetemp` module (`sudo modprobe drivetemp`) so drive temperatures are exposed via `hwmon` without extra privileges. If you still need `--enable-smartctl`, add a `systemd` drop-in (`sudo systemctl edit pifly`) granting the required raw-I/O access for the target block device(s):
 

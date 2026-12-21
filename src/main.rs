@@ -19,6 +19,11 @@ use pifly::{log_info, log_warn};
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::parse();
+    if config.cors_origins.iter().any(|origin| origin == "*") {
+        log_warn!(
+            "--cors-origin '*' allows any cross-origin browser client and disables origin isolation"
+        );
+    }
     let collector = LinuxCollector::with_process_interval(
         config.top_processes as usize,
         config.process_interval(),
@@ -29,14 +34,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.sample_interval(),
         config.max_listeners,
     );
-    let app = api::router_with_cors(Arc::clone(&hub), config.cors_origins.clone());
+    let app = api::router_with_security(
+        Arc::clone(&hub),
+        config.cors_origins.clone(),
+        config.bind.ip(),
+        config.allowed_hosts.clone(),
+    );
 
     let max_connections = config.max_listeners.saturating_mul(2).max(64);
     let tcp_listener = TcpListener::bind(config.bind).await?;
     let listener = LimitedListener::new(tcp_listener, max_connections);
 
     log_info!(
-        "pifly listening on {} (interval_ms={}, process_interval_ms={}, top_processes={}, max_listeners={}, max_connections={}, enable_smartctl={}, cors_origins={})",
+        "pifly listening on {} (interval_ms={}, process_interval_ms={}, top_processes={}, max_listeners={}, max_connections={}, enable_smartctl={}, cors_origins={}, allowed_hosts={})",
         config.bind,
         config.interval_ms,
         config.process_interval_ms,
@@ -45,6 +55,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_connections,
         config.enable_smartctl,
         config.cors_origins.len(),
+        config.allowed_hosts.len(),
     );
 
     axum::serve(listener, app)
@@ -121,16 +132,14 @@ fn configure_tcp_keepalive(stream: &TcpStream) {
     use std::os::fd::AsRawFd;
 
     let fd = stream.as_raw_fd();
-    let set_opt = |level: libc::c_int, name: libc::c_int, val: libc::c_int| {
-        unsafe {
-            libc::setsockopt(
-                fd,
-                level,
-                name,
-                (&raw const val).cast::<libc::c_void>(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-        }
+    let set_opt = |level: libc::c_int, name: libc::c_int, val: libc::c_int| unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            name,
+            (&raw const val).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
     };
 
     set_opt(libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1);
