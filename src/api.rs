@@ -369,17 +369,17 @@ async fn health(State(state): State<ApiState>) -> Response {
 }
 
 async fn system_info(State(state): State<ApiState>) -> Response {
-    json_response(&state.hub.system_info())
+    json_response(&state.hub.system_info_async().await)
 }
 
 async fn snapshot(State(state): State<ApiState>) -> Response {
-    let frame = state.hub.snapshot_frame();
+    let frame = state.hub.snapshot_frame_async().await;
     json_bytes_response(Bytes::from(frame.json))
 }
 
 async fn processes(State(state): State<ApiState>, RawQuery(raw_query): RawQuery) -> Response {
     let (sort, limit) = parse_process_query(raw_query.as_deref());
-    let snap = state.hub.snapshot();
+    let snap = state.hub.snapshot_async().await;
     let mut list = snap.processes.clone();
 
     match sort {

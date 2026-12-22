@@ -1,23 +1,25 @@
-use std::io;
-use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
-use axum::serve::Listener;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::net::TcpListener;
 
 use pifly::api;
 use pifly::collectors::LinuxCollector;
 use pifly::config::Config;
 use pifly::hub::TelemetryHub;
+use pifly::server::LimitedListener;
 use pifly::{log_info, log_warn};
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .thread_keep_alive(Duration::from_secs(5))
+        .build()?;
+    runtime.block_on(run())
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::parse();
     if config.cors_origins.iter().any(|origin| origin == "*") {
         log_warn!(
@@ -63,138 +65,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     Ok(())
-}
-
-struct LimitedListener {
-    inner: TcpListener,
-    semaphore: Arc<Semaphore>,
-}
-
-impl LimitedListener {
-    fn new(inner: TcpListener, max_connections: usize) -> Self {
-        Self {
-            inner,
-            semaphore: Arc::new(Semaphore::new(max_connections.max(1))),
-        }
-    }
-}
-
-impl Listener for LimitedListener {
-    type Io = TrackedStream;
-    type Addr = SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        let permit = Arc::clone(&self.semaphore)
-            .acquire_owned()
-            .await
-            .expect("connection semaphore closed");
-
-        loop {
-            match self.inner.accept().await {
-                Ok((stream, addr)) => {
-                    let _ = stream.set_nodelay(true);
-                    configure_tcp_keepalive(&stream);
-                    return (
-                        TrackedStream {
-                            inner: stream,
-                            _permit: permit,
-                        },
-                        addr,
-                    );
-                }
-                Err(err) => {
-                    if is_transient_connection_error(&err) {
-                        continue;
-                    }
-                    log_warn!("accept error (backing off): {err}");
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
-            }
-        }
-    }
-
-    fn local_addr(&self) -> io::Result<Self::Addr> {
-        self.inner.local_addr()
-    }
-}
-
-fn is_transient_connection_error(err: &io::Error) -> bool {
-    matches!(
-        err.kind(),
-        io::ErrorKind::ConnectionRefused
-            | io::ErrorKind::ConnectionAborted
-            | io::ErrorKind::ConnectionReset
-    )
-}
-
-#[cfg(target_os = "linux")]
-fn configure_tcp_keepalive(stream: &TcpStream) {
-    use std::os::fd::AsRawFd;
-
-    let fd = stream.as_raw_fd();
-    let set_opt = |level: libc::c_int, name: libc::c_int, val: libc::c_int| unsafe {
-        libc::setsockopt(
-            fd,
-            level,
-            name,
-            (&raw const val).cast::<libc::c_void>(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-    };
-
-    set_opt(libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1);
-    set_opt(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 15);
-    set_opt(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 5);
-    set_opt(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3);
-    set_opt(libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, 30_000);
-}
-
-#[cfg(not(target_os = "linux"))]
-fn configure_tcp_keepalive(_stream: &TcpStream) {}
-
-struct TrackedStream {
-    inner: TcpStream,
-    _permit: OwnedSemaphorePermit,
-}
-
-impl AsyncRead for TrackedStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for TrackedStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored()
-    }
 }
 
 async fn shutdown_signal(hub: Arc<TelemetryHub>) {

@@ -177,6 +177,13 @@ impl TelemetryHub {
         guard.collect_system_info()
     }
 
+    pub async fn system_info_async(self: &Arc<Self>) -> SystemInfo {
+        let hub = Arc::clone(self);
+        tokio::task::spawn_blocking(move || hub.system_info())
+            .await
+            .expect("system info collector task failed")
+    }
+
     pub fn snapshot_frame(&self) -> TelemetryFrame {
         if let Some(frame) = self.fresh_frame() {
             return frame;
@@ -194,6 +201,16 @@ impl TelemetryHub {
         frame
     }
 
+    pub async fn snapshot_frame_async(self: &Arc<Self>) -> TelemetryFrame {
+        if let Some(frame) = self.fresh_frame() {
+            return frame;
+        }
+        let hub = Arc::clone(self);
+        tokio::task::spawn_blocking(move || hub.snapshot_frame())
+            .await
+            .expect("snapshot collector task failed")
+    }
+
     fn fresh_frame(&self) -> Option<TelemetryFrame> {
         let state = self.state.lock().expect("hub state lock poisoned");
         let (captured_at, frame) = state.latest.as_ref()?;
@@ -208,9 +225,22 @@ impl TelemetryHub {
         self.snapshot_frame().snapshot
     }
 
+    pub async fn snapshot_async(self: &Arc<Self>) -> Arc<TelemetrySnapshot> {
+        self.snapshot_frame_async().await.snapshot
+    }
+
     fn collect_frame(&self) -> TelemetryFrame {
         let mut guard = self.collector.lock().expect("collector lock poisoned");
-        TelemetryFrame::from_snapshot(guard.collect_snapshot())
+        let snapshot = guard.collect_snapshot();
+        drop(guard);
+        TelemetryFrame::from_snapshot(snapshot)
+    }
+
+    async fn collect_frame_async(self: &Arc<Self>) -> TelemetryFrame {
+        let hub = Arc::clone(self);
+        tokio::task::spawn_blocking(move || hub.collect_frame())
+            .await
+            .expect("frame collector task failed")
     }
 
     fn release_listener(&self) {
@@ -261,7 +291,7 @@ async fn run_sampler(hub: Arc<TelemetryHub>, generation: u64, initial_delay: Dur
                     }
                 }
 
-                let frame = hub.collect_frame();
+                let frame = hub.collect_frame_async().await;
 
                 {
                     let mut state = hub.state.lock().expect("hub state lock poisoned");

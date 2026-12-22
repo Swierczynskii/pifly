@@ -894,3 +894,192 @@ async fn stream_and_data_endpoints_reject_disallowed_origins() {
         assert!(!hub.is_sampler_running());
     }
 }
+
+struct SlowBlockingCollector {
+    snapshot_calls: Arc<AtomicUsize>,
+    system_calls: Arc<AtomicUsize>,
+    snapshot_delay: Duration,
+    system_delay: Duration,
+}
+
+impl TelemetryCollector for SlowBlockingCollector {
+    fn collect_system_info(&self) -> SystemInfo {
+        std::thread::sleep(self.system_delay);
+        self.system_calls.fetch_add(1, Ordering::SeqCst);
+        SystemInfo {
+            hostname: Some("slow-pi".to_string()),
+            ..SystemInfo::default()
+        }
+    }
+
+    fn collect_snapshot(&mut self) -> TelemetrySnapshot {
+        std::thread::sleep(self.snapshot_delay);
+        let n = self.snapshot_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        TelemetrySnapshot {
+            timestamp_unix_ms: n as u64 * 1000,
+            ..TelemetrySnapshot::default()
+        }
+    }
+}
+
+#[tokio::test]
+async fn slow_blocking_snapshot_does_not_block_health() {
+    let snapshot_calls = Arc::new(AtomicUsize::new(0));
+    let system_calls = Arc::new(AtomicUsize::new(0));
+    let hub = TelemetryHub::new(
+        Box::new(SlowBlockingCollector {
+            snapshot_calls: Arc::clone(&snapshot_calls),
+            system_calls,
+            snapshot_delay: Duration::from_millis(400),
+            system_delay: Duration::from_millis(400),
+        }),
+        Duration::from_secs(10),
+    );
+    let app = api::router(Arc::clone(&hub));
+
+    let snapshot_task = tokio::spawn({
+        let app = app.clone();
+        async move {
+            app.oneshot(
+                Request::builder()
+                    .uri("/api/snapshot")
+                    .header(header::HOST, "127.0.0.1:9100")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    });
+
+    sleep(Duration::from_millis(30)).await;
+
+    let started = std::time::Instant::now();
+    let health = timeout(
+        Duration::from_millis(200),
+        app.oneshot(
+            Request::builder()
+                .uri("/api/health")
+                .header(header::HOST, "127.0.0.1:9100")
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    )
+    .await
+    .expect("health request blocked behind slow snapshot collection")
+    .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+    assert!(started.elapsed() < Duration::from_millis(200));
+
+    let snapshot_resp = timeout(Duration::from_secs(2), snapshot_task)
+        .await
+        .expect("snapshot request did not complete")
+        .unwrap();
+    assert_eq!(snapshot_resp.status(), StatusCode::OK);
+    let snap: TelemetrySnapshot = serde_json::from_slice(
+        &snapshot_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(snap.timestamp_unix_ms, 1000);
+    assert_eq!(snapshot_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn slow_blocking_system_info_does_not_block_health() {
+    let snapshot_calls = Arc::new(AtomicUsize::new(0));
+    let system_calls = Arc::new(AtomicUsize::new(0));
+    let hub = TelemetryHub::new(
+        Box::new(SlowBlockingCollector {
+            snapshot_calls,
+            system_calls: Arc::clone(&system_calls),
+            snapshot_delay: Duration::from_millis(400),
+            system_delay: Duration::from_millis(400),
+        }),
+        Duration::from_secs(10),
+    );
+    let app = api::router(Arc::clone(&hub));
+
+    let system_task = tokio::spawn({
+        let app = app.clone();
+        async move {
+            app.oneshot(
+                Request::builder()
+                    .uri("/api/system")
+                    .header(header::HOST, "127.0.0.1:9100")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    });
+
+    sleep(Duration::from_millis(30)).await;
+
+    let started = std::time::Instant::now();
+    let health = timeout(
+        Duration::from_millis(200),
+        app.oneshot(
+            Request::builder()
+                .uri("/api/health")
+                .header(header::HOST, "127.0.0.1:9100")
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    )
+    .await
+    .expect("health request blocked behind slow system info collection")
+    .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+    assert!(started.elapsed() < Duration::from_millis(200));
+
+    let system_resp = timeout(Duration::from_secs(2), system_task)
+        .await
+        .expect("system request did not complete")
+        .unwrap();
+    assert_eq!(system_resp.status(), StatusCode::OK);
+    let sys: SystemInfo =
+        serde_json::from_slice(&system_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(sys.hostname.as_deref(), Some("slow-pi"));
+    assert_eq!(system_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn concurrent_async_snapshot_requests_coalesce() {
+    let snapshot_calls = Arc::new(AtomicUsize::new(0));
+    let hub = TelemetryHub::new(
+        Box::new(SlowCountingCollector {
+            snapshot_calls: Arc::clone(&snapshot_calls),
+            delay: Duration::from_millis(80),
+        }),
+        Duration::from_millis(100),
+    );
+
+    let first = hub.snapshot_frame_async().await;
+    assert_eq!(first.snapshot.timestamp_unix_ms, 1000);
+    assert_eq!(snapshot_calls.load(Ordering::SeqCst), 1);
+
+    sleep(Duration::from_millis(120)).await;
+
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let hub = Arc::clone(&hub);
+            tokio::spawn(async move { hub.snapshot_frame_async().await })
+        })
+        .collect();
+    let mut frames = Vec::new();
+    for handle in handles {
+        frames.push(handle.await.unwrap());
+    }
+
+    assert_eq!(snapshot_calls.load(Ordering::SeqCst), 2);
+    for frame in &frames {
+        assert_eq!(frame.snapshot.timestamp_unix_ms, 2000);
+    }
+}
