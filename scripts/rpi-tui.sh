@@ -1,7 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
-CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/pifly"
+CONFIG_BASE="${XDG_CONFIG_HOME:-}"
+if [[ -z "$CONFIG_BASE" || "$CONFIG_BASE" != /* ]]; then
+  CONFIG_BASE="${HOME:-}"
+  [[ "$CONFIG_BASE" == /* ]] || {
+    echo "Error: HOME must be set to an absolute path" >&2
+    exit 1
+  }
+  CONFIG_BASE="${CONFIG_BASE%/}/.config"
+else
+  CONFIG_BASE="${CONFIG_BASE%/}"
+fi
+CONFIG_DIR="${CONFIG_BASE}/pifly"
 CONFIG_FILE="${CONFIG_DIR}/tui.env"
 
 RPI_USER="${RPI_USER:-}"
@@ -11,6 +23,9 @@ RPI_LOCAL_PORT="${RPI_LOCAL_PORT:-}"
 RPI_URL="${RPI_URL:-}"
 ONCE=0
 RESET_CONFIG=0
+CLI_USER_SET=0
+CLI_HOST_SET=0
+CLI_URL_SET=0
 
 die() {
   echo "Error: $*" >&2
@@ -51,12 +66,14 @@ Interactive fallback & saved config:
   are set, the script prompts interactively for SSH user and host and saves
   them as plain KEY=VALUE lines to ${XDG_CONFIG_HOME:-~/.config}/pifly/tui.env
   (mode 600) for future runs.
+  Explicit --user/--host (or RPI_USER/RPI_HOST) take precedence over a saved
+  RPI_URL in the config file.
 
 Requirements:
   Local machine:
     - bash (4+)
     - curl
-    - jq
+    - jq (1.6+)
     - ssh (with key-based or password auth to the Raspberry Pi, unless --url is used)
   Raspberry Pi:
     - pifly service running and listening on the configured port (default 9100)
@@ -71,11 +88,11 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    -u|--user)      need_arg "$@"; RPI_USER="$2"; shift 2 ;;
-    -H|--host)      need_arg "$@"; RPI_HOST="$2"; shift 2 ;;
+    -u|--user)      need_arg "$@"; RPI_USER="$2"; CLI_USER_SET=1; shift 2 ;;
+    -H|--host)      need_arg "$@"; RPI_HOST="$2"; CLI_HOST_SET=1; shift 2 ;;
     -p|--port)      need_arg "$@"; RPI_PORT="$2"; shift 2 ;;
     --local-port)   need_arg "$@"; RPI_LOCAL_PORT="$2"; shift 2 ;;
-    --url)          need_arg "$@"; RPI_URL="$2"; shift 2 ;;
+    --url)          need_arg "$@"; RPI_URL="$2"; CLI_URL_SET=1; shift 2 ;;
     --once)         ONCE=1; shift ;;
     --reset-config) RESET_CONFIG=1; shift ;;
     -h|--help)      usage; exit 0 ;;
@@ -83,10 +100,21 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if (( (CLI_USER_SET || CLI_HOST_SET) && ! CLI_URL_SET )); then
+  RPI_URL=""
+fi
+
+EXPLICIT_SSH=0
+if [[ -n "$RPI_USER" || -n "$RPI_HOST" ]]; then
+  EXPLICIT_SSH=1
+fi
+
 load_config() {
   [[ ! -L "$CONFIG_DIR" ]] || die "refusing symlink config directory: ${CONFIG_DIR}"
   [[ ! -L "$CONFIG_FILE" ]] || die "refusing symlink config file: ${CONFIG_FILE}"
-  [[ ! -L "$CONFIG_FILE" && -f "$CONFIG_FILE" ]] || return 0
+  [[ -f "$CONFIG_FILE" ]] || return 0
+  [[ -O "$CONFIG_DIR" ]] || die "refusing config directory not owned by current user: ${CONFIG_DIR}"
+  [[ -O "$CONFIG_FILE" ]] || die "refusing config file not owned by current user: ${CONFIG_FILE}"
 
   local line key val
   while IFS= read -r line || [[ -n "$line" ]]; do
@@ -102,11 +130,11 @@ load_config() {
       fi
     fi
     case "$key" in
-      RPI_USER)       : "${RPI_USER:=$val}" ;;
-      RPI_HOST)       : "${RPI_HOST:=$val}" ;;
-      RPI_PORT)       : "${RPI_PORT:=$val}" ;;
-      RPI_LOCAL_PORT) : "${RPI_LOCAL_PORT:=$val}" ;;
-      RPI_URL)        : "${RPI_URL:=$val}" ;;
+      RPI_USER)       [[ -n "$RPI_USER" ]] || RPI_USER="$val" ;;
+      RPI_HOST)       [[ -n "$RPI_HOST" ]] || RPI_HOST="$val" ;;
+      RPI_PORT)       [[ -n "$RPI_PORT" ]] || RPI_PORT="$val" ;;
+      RPI_LOCAL_PORT) [[ -n "$RPI_LOCAL_PORT" ]] || RPI_LOCAL_PORT="$val" ;;
+      RPI_URL)        if (( ! EXPLICIT_SSH )) && [[ -z "$RPI_URL" ]]; then RPI_URL="$val"; fi ;;
       *)              ;;
     esac
   done < "$CONFIG_FILE"
@@ -114,6 +142,7 @@ load_config() {
 
 if (( RESET_CONFIG )); then
   [[ ! -L "$CONFIG_DIR" ]] || die "refusing symlink config directory: ${CONFIG_DIR}"
+  [[ ! -L "$CONFIG_FILE" ]] || die "refusing symlink config file: ${CONFIG_FILE}"
   rm -f "$CONFIG_FILE"
 fi
 
@@ -139,8 +168,8 @@ validate_port() {
 }
 
 validate_url() {
-  local re='^https?://[^[:space:][:cntrl:]]+$'
-  [[ "$1" =~ $re ]] || die "invalid URL: $1 (must be http:// or https:// without whitespace)"
+  local re='^https?://([^/?#@[:space:][:cntrl:]]+@)?[^/?#@[:space:][:cntrl:]]+([/?#][^[:space:][:cntrl:]]*)?$'
+  [[ "$1" =~ $re ]] || die "invalid URL: $1 (must be http:// or https:// with a host and without whitespace)"
 }
 
 check_deps() {
@@ -164,10 +193,18 @@ save_config() {
 
   [[ ! -L "$CONFIG_DIR" ]] || die "refusing symlink config directory: ${CONFIG_DIR}"
   [[ ! -L "$CONFIG_FILE" ]] || die "refusing symlink config file: ${CONFIG_FILE}"
+  if [[ -e "$CONFIG_DIR" ]]; then
+    [[ -d "$CONFIG_DIR" && -O "$CONFIG_DIR" ]] \
+      || die "refusing config directory not owned by current user: ${CONFIG_DIR}"
+  fi
+  if [[ -e "$CONFIG_FILE" ]]; then
+    [[ -f "$CONFIG_FILE" && -O "$CONFIG_FILE" ]] \
+      || die "refusing config file not owned by current user: ${CONFIG_FILE}"
+  fi
 
   install -d -m 0700 "$CONFIG_DIR"
   local tmp
-  tmp="$(umask 077 && mktemp "${CONFIG_DIR}/tui.env.XXXXXX")"
+  tmp="$(mktemp "${CONFIG_DIR}/tui.env.XXXXXX")"
   if ! printf 'RPI_USER=%s\nRPI_HOST=%s\nRPI_PORT=%s\n' \
        "$RPI_USER" "$RPI_HOST" "$RPI_PORT" > "$tmp"; then
     rm -f "$tmp"
@@ -218,8 +255,8 @@ cleanup() {
   if [[ -n "$CTL_SOCK" && -S "$CTL_SOCK" ]]; then
     ssh -S "$CTL_SOCK" -O exit -- "$RPI_HOST" >/dev/null 2>&1 || true
   fi
-  if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
-    rm -rf "$TMP_DIR"
+  if [[ -n "$TMP_DIR" && -d "$TMP_DIR" && ! -L "$TMP_DIR" ]]; then
+    rm -rf "$TMP_DIR" || true
   fi
 }
 trap cleanup EXIT
@@ -227,14 +264,14 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-TMP_DIR="$(umask 077 && mktemp -d)"
+TMP_DIR="$(mktemp -d)"
 
 api_curl() {
   local url="$1"
   shift
-  local args=(-fsS -g --proto "=http,https" --proto-redir "=http,https" --connect-timeout 5)
+  local args=(-q -fsS -g --proto "=http,https" --proto-redir "=http,https" --connect-timeout 5)
   if [[ -n "$TUNNEL_SOCK" ]]; then
-    args+=(--unix-socket "$TUNNEL_SOCK")
+    args+=(--unix-socket "$TUNNEL_SOCK" --noproxy "*")
   fi
   if (( $# > 0 )); then
     args+=("$@")
@@ -274,11 +311,11 @@ else
     -- "$RPI_HOST" \
     || die "SSH tunnel to ${RPI_USER}@${RPI_HOST} failed."
 
-  api_curl "${BASE_URL}/api/health" --max-time 5 >/dev/null \
+  api_curl "${BASE_URL}/api/health" --max-time 5 --max-filesize 1048576 >/dev/null \
     || die "could not reach pifly via ${RPI_USER}@${RPI_HOST}:${RPI_PORT} (make sure pifly is running)."
 fi
 
-SYSTEM_JSON="$(api_curl "${BASE_URL}/api/system" --max-time 5)" \
+SYSTEM_JSON="$(api_curl "${BASE_URL}/api/system" --max-time 5 --max-filesize 8388608)" \
   || die "failed to fetch /api/system from ${BASE_URL}"
 jq -e 'type == "object"' >/dev/null <<< "$SYSTEM_JSON" \
   || die "invalid JSON object received from /api/system"
@@ -524,7 +561,7 @@ render_snapshot() {
 }
 
 if (( ONCE )); then
-  SNAP_JSON="$(api_curl "${BASE_URL}/api/snapshot" --max-time 5)" \
+  SNAP_JSON="$(api_curl "${BASE_URL}/api/snapshot" --max-time 5 --max-filesize 8388608)" \
     || die "failed to fetch /api/snapshot from ${BASE_URL}"
   render_snapshot "$SNAP_JSON"
   exit 0
