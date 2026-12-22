@@ -34,6 +34,7 @@ die() {
 
 need_arg() {
   [[ $# -ge 2 ]] || die "$1 requires an argument"
+  [[ -n "$2" ]] || die "$1 requires a non-empty argument"
 }
 
 have() {
@@ -55,7 +56,8 @@ Connection options (priority: CLI flags > env vars > saved config):
                             [default: private Unix domain socket]
                             (env: RPI_LOCAL_PORT)
       --url <URL>           Connect directly to an HTTP(S) base URL without SSH
-                            (e.g. http://<host>:9100 or https://<host>/monitor)
+                            (e.g. http://<host>:9100 or https://<host>/monitor;
+                            query strings and fragments are not supported)
                             (env: RPI_URL)
       --once                Fetch a single snapshot, render once, and exit
       --reset-config        Remove saved SSH user/host config and re-prompt
@@ -168,8 +170,8 @@ validate_port() {
 }
 
 validate_url() {
-  local re='^https?://([^/?#@[:space:][:cntrl:]]+@)?[^/?#@[:space:][:cntrl:]]+([/?#][^[:space:][:cntrl:]]*)?$'
-  [[ "$1" =~ $re ]] || die "invalid URL: $1 (must be http:// or https:// with a host and without whitespace)"
+  local re='^https?://([^/?#@[:space:][:cntrl:]]+@)?[^/?#@[:space:][:cntrl:]]+(/[^?#[:space:][:cntrl:]]*)?$'
+  [[ "$1" =~ $re ]] || die "invalid URL: $1 (must be http:// or https:// with a host and optional path, without query, fragment, or whitespace)"
 }
 
 check_deps() {
@@ -245,6 +247,7 @@ fi
 TMP_DIR=""
 CTL_SOCK=""
 TUNNEL_SOCK=""
+SSH_TUNNEL=0
 ALT_SCREEN=0
 
 cleanup() {
@@ -271,7 +274,10 @@ api_curl() {
   shift
   local args=(-q -fsS -g --proto "=http,https" --proto-redir "=http,https" --connect-timeout 5)
   if [[ -n "$TUNNEL_SOCK" ]]; then
-    args+=(--unix-socket "$TUNNEL_SOCK" --noproxy "*")
+    args+=(--unix-socket "$TUNNEL_SOCK")
+  fi
+  if (( SSH_TUNNEL )); then
+    args+=(--noproxy "*")
   fi
   if (( $# > 0 )); then
     args+=("$@")
@@ -282,6 +288,7 @@ api_curl() {
 if [[ -n "$RPI_URL" ]]; then
   BASE_URL="${RPI_URL%/}"
 else
+  SSH_TUNNEL=1
   CTL_SOCK="${TMP_DIR}/ctl.sock"
   if [[ -n "$RPI_LOCAL_PORT" ]]; then
     BASE_URL="http://127.0.0.1:${RPI_LOCAL_PORT}"
