@@ -1,6 +1,6 @@
 [package]
 name = "pifly"
-version = "0.0.3"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Lightweight on-demand Raspberry Pi system telemetry service (REST + WebSocket + SSE)"
