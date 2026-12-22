@@ -72,7 +72,7 @@ fn is_trusted_system_binary(path: &Path) -> bool {
     let Some((target, symlinks_trusted)) = resolve_symlink_target(path) else {
         return false;
     };
-    let Ok(meta) = fs::metadata(&target) else {
+    let Ok(meta) = fs::symlink_metadata(&target) else {
         return false;
     };
     symlinks_trusted && is_trusted_binary_metadata(meta.is_file(), meta.uid(), meta.mode())
@@ -102,9 +102,12 @@ fn resolve_symlink_target(path: &Path) -> Option<(std::path::PathBuf, bool)> {
         current = if link.is_absolute() {
             link
         } else {
-            current
+            let parent = current
                 .parent()
-                .map_or(link.clone(), |parent| parent.join(&link))
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let resolved_parent = fs::canonicalize(parent).ok()?;
+            resolved_parent.join(link)
         };
     }
 
@@ -391,6 +394,7 @@ mod tests {
                     .join(format!("pifly-resolve-binary-{}-{id}", std::process::id()));
                 let _ = fs::remove_dir_all(&path);
                 fs::create_dir_all(&path).unwrap();
+                let path = fs::canonicalize(&path).unwrap();
                 Self { path }
             }
         }
@@ -430,15 +434,57 @@ mod tests {
             symlink(&target, &link1).unwrap();
             symlink("vcgencmd-link1", &link2).unwrap();
 
-            assert_eq!(resolve_symlink_target(&target).unwrap().0, target);
-            assert_eq!(resolve_symlink_target(&link1).unwrap().0, target);
-            assert_eq!(resolve_symlink_target(&link2).unwrap().0, target);
+            let target_resolved = resolve_symlink_target(&target).unwrap();
+            assert_eq!(target_resolved.0, target);
+            assert!(target_resolved.1);
+
+            let link_owner_is_root = fs::symlink_metadata(&link1).unwrap().uid() == 0;
+            let link1_resolved = resolve_symlink_target(&link1).unwrap();
+            assert_eq!(link1_resolved.0, target);
+            assert_eq!(link1_resolved.1, link_owner_is_root);
+            let link2_resolved = resolve_symlink_target(&link2).unwrap();
+            assert_eq!(link2_resolved.0, target);
+            assert_eq!(link2_resolved.1, link_owner_is_root);
 
             let loop_a = dir.path.join("loop-a");
             let loop_b = dir.path.join("loop-b");
             symlink(&loop_b, &loop_a).unwrap();
             symlink(&loop_a, &loop_b).unwrap();
             assert!(resolve_symlink_target(&loop_a).is_none());
+        }
+
+        #[test]
+        fn resolves_relative_symlinks_through_directory_symlinks() {
+            let dir = TempDir::new();
+            let real_dir = dir.path.join("real");
+            fs::create_dir_all(&real_dir).unwrap();
+            let target = create_file(&dir, "target", 0o755);
+            let link = real_dir.join("link");
+            symlink("../target", &link).unwrap();
+            let dir_link = dir.path.join("a");
+            symlink("real", &dir_link).unwrap();
+
+            let path = dir_link.join("link");
+            let resolved = resolve_symlink_target(&path).unwrap();
+            assert_eq!(
+                fs::canonicalize(&resolved.0).unwrap(),
+                fs::canonicalize(&target).unwrap()
+            );
+            assert_eq!(resolved.1, fs::symlink_metadata(&link).unwrap().uid() == 0);
+        }
+
+        #[test]
+        fn rejects_non_root_owned_binary() {
+            let dir = TempDir::new();
+            let path = create_file(&dir, "non-root-755", 0o755);
+            if fs::symlink_metadata(&path).unwrap().uid() == 0 {
+                std::os::unix::fs::chown(&path, Some(1000), None).unwrap();
+            }
+            assert_ne!(fs::symlink_metadata(&path).unwrap().uid(), 0);
+            assert!(!is_trusted_system_binary(&path));
+            let link = dir.path.join("non-root-link");
+            symlink(&path, &link).unwrap();
+            assert!(!is_trusted_system_binary(&link));
         }
 
         #[test]
