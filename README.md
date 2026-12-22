@@ -56,7 +56,7 @@ A lightweight Bash TUI client is included in [`scripts/rpi-tui.sh`](scripts/rpi-
 
 ### Requirements
 
-- **Local machine:** `bash` (4+), `curl`, `jq`, and `ssh` (unless using `--url`).
+- **Local machine:** `bash` (4+), `curl`, `jq` (1.6+), and `ssh` (unless using `--url`).
 - **Raspberry Pi:** `pifly` running and listening on the configured port (default `9100`).
 
 ### Usage
@@ -93,7 +93,7 @@ All options can be passed as CLI flags or environment variables:
 | `--process-interval-ms` | `PIFLY_PROCESS_INTERVAL_MS` | `3000` | Interval between `/proc` process table rescans (`100..=60000` ms) |
 | `--top-processes` | `PIFLY_TOP_PROCESSES` | `15` | Max top processes included (`0` disables `/proc` scan) |
 | `--max-listeners` | `PIFLY_MAX_LISTENERS` | `32` | Max concurrent streaming (`/api/ws`, `/api/stream`) clients (`1..=1024`) |
-| `--cors-origin` | `PIFLY_CORS_ORIGIN` | *(none)* | Allowed cross-origin URL (disabled unless explicitly allowlisted; `*` disables origin isolation and logs a warning) |
+| `--cors-origin` | `PIFLY_CORS_ORIGIN` | *(none)* | Allowed cross-origin URL(s) (repeatable or comma-separated; disabled unless explicitly allowlisted; `*` disables origin isolation and logs a warning) |
 | `--allowed-host` | `PIFLY_ALLOWED_HOST` | *(none)* | Additional allowed `Host` header hostname or `host:port` for reverse-proxy setups (repeatable or comma-separated) |
 | `--enable-smartctl` | `PIFLY_ENABLE_SMARTCTL` | `false` | Optional `smartctl` fallback for SATA/USB drive temperatures (cached 30s) |
 | — | `RUST_LOG` | `info` | Log level (`error`, `warn`, `info`, `debug`) |
@@ -110,12 +110,13 @@ All options can be passed as CLI flags or environment variables:
 
 - **Localhost-only by default:** `pifly` serves unauthenticated HTTP and binds to `127.0.0.1:9100` by default. For remote monitoring, prefer `scripts/rpi-tui.sh` over SSH or put `pifly` behind an authenticated HTTPS reverse proxy or VPN rather than exposing it directly on the network.
 - **Host & Origin validation:** Every request validates the `Host` header against loopback names (`localhost`, `127.0.0.1`, `[::1]`), the configured `--bind` IP, and optional `--allowed-host` entries, blocking DNS rebinding. Streaming and data endpoints (`/api/ws`, `/api/stream`, `/api/snapshot`, `/api/processes`) also reject cross-site `Origin` headers unless they match the request `Host` or `--cors-origin`.
-- **CORS:** Cross-origin CORS headers are disabled by default unless `--cors-origin` / `PIFLY_CORS_ORIGIN` is explicitly configured. Using `*` logs a startup warning because it disables browser origin isolation.
+- **CORS:** Cross-origin CORS headers are disabled by default unless `--cors-origin` / `PIFLY_CORS_ORIGIN` is explicitly configured (repeatable or comma-separated). Using `*` logs a startup warning because it disables browser origin isolation.
 - **Tight `systemd` sandboxing:** `deploy/pifly.service` runs under `DynamicUser=yes` with no capabilities, restricted syscalls, and `DevicePolicy=closed` (allowing only `/dev/vchiq rw` via the `video` group for `vcgencmd`).
 - **Using `--enable-smartctl` under `systemd`:** Prefer loading the kernel `drivetemp` module (`sudo modprobe drivetemp`) so drive temperatures are exposed via `hwmon` without extra privileges. If you still need `--enable-smartctl`, add a `systemd` drop-in (`sudo systemctl edit pifly`) granting the required raw-I/O access for the target block device(s):
 
 ```ini
 [Service]
+Environment=PIFLY_ENABLE_SMARTCTL=true
 SupplementaryGroups=video disk
 CapabilityBoundingSet=CAP_SYS_RAWIO
 AmbientCapabilities=CAP_SYS_RAWIO
@@ -126,11 +127,25 @@ DeviceAllow=/dev/sda r
 
 ## Building & Deploying on Raspberry Pi
 
+### Prerequisites
+
+- **Rust 1.85+** with Cargo (required for Rust edition 2024).
+
 ### Option A: Build directly on the Raspberry Pi
 
 ```bash
 cargo build --release
+```
+
+Run the binary directly to test it:
+
+```bash
 ./target/release/pifly
+```
+
+Then copy the binary and service file to your home directory:
+
+```bash
 cp target/release/pifly ~/pifly
 cp deploy/pifly.service ~/pifly.service
 ```

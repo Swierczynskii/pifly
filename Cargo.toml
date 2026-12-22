@@ -2,6 +2,7 @@
 name = "pifly"
 version = "0.0.3"
 edition = "2024"
+rust-version = "1.85"
 description = "Lightweight on-demand Raspberry Pi system telemetry service (REST + WebSocket + SSE)"
 license = "MIT"
 
