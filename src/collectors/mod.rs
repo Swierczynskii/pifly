@@ -56,26 +56,64 @@ pub(crate) fn is_safe_device_name(name: &str) -> bool {
 }
 
 pub(crate) fn resolve_system_binary(candidates: &[&'static str]) -> Option<&'static str> {
-    for &path in candidates {
-        if let Ok(meta) = fs::metadata(path)
-            && meta.is_file()
-            && is_not_world_writable(&meta)
-        {
-            return Some(path);
-        }
-    }
-    None
+    candidates
+        .iter()
+        .copied()
+        .find(|path| is_trusted_system_binary(Path::new(path)))
 }
 
 #[cfg(unix)]
-fn is_not_world_writable(meta: &fs::Metadata) -> bool {
+const MAX_SYMLINK_DEPTH: usize = 40;
+
+#[cfg(unix)]
+fn is_trusted_system_binary(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    meta.mode() & 0o002 == 0
+
+    let Some((target, symlinks_trusted)) = resolve_symlink_target(path) else {
+        return false;
+    };
+    let Ok(meta) = fs::metadata(&target) else {
+        return false;
+    };
+    symlinks_trusted && is_trusted_binary_metadata(meta.is_file(), meta.uid(), meta.mode())
+}
+
+#[cfg(unix)]
+fn is_trusted_binary_metadata(is_file: bool, uid: u32, mode: u32) -> bool {
+    is_file && uid == 0 && mode & 0o022 == 0
+}
+
+#[cfg(unix)]
+fn resolve_symlink_target(path: &Path) -> Option<(std::path::PathBuf, bool)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut current = path.to_path_buf();
+    let mut symlinks_trusted = true;
+
+    for _ in 0..=MAX_SYMLINK_DEPTH {
+        let meta = fs::symlink_metadata(&current).ok()?;
+        if !meta.file_type().is_symlink() {
+            return Some((current, symlinks_trusted));
+        }
+        if meta.uid() != 0 {
+            symlinks_trusted = false;
+        }
+        let link = fs::read_link(&current).ok()?;
+        current = if link.is_absolute() {
+            link
+        } else {
+            current
+                .parent()
+                .map_or(link.clone(), |parent| parent.join(&link))
+        };
+    }
+
+    None
 }
 
 #[cfg(not(unix))]
-fn is_not_world_writable(_meta: &fs::Metadata) -> bool {
-    true
+fn is_trusted_system_binary(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
 #[cfg(unix)]
@@ -330,5 +368,107 @@ mod tests {
         assert!(!is_safe_device_name("sda/../../etc"));
         assert!(!is_safe_device_name("sda\0"));
         assert!(!is_safe_device_name("sda 1"));
+    }
+
+    #[cfg(unix)]
+    mod unix {
+        use super::*;
+        use std::fs::Permissions;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+
+        struct TempDir {
+            path: PathBuf,
+        }
+
+        impl TempDir {
+            fn new() -> Self {
+                let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir()
+                    .join(format!("pifly-resolve-binary-{}-{id}", std::process::id()));
+                let _ = fs::remove_dir_all(&path);
+                fs::create_dir_all(&path).unwrap();
+                Self { path }
+            }
+        }
+
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.path);
+            }
+        }
+
+        fn create_file(dir: &TempDir, name: &str, mode: u32) -> PathBuf {
+            let path = dir.path.join(name);
+            fs::write(&path, b"binary").unwrap();
+            fs::set_permissions(&path, Permissions::from_mode(mode)).unwrap();
+            path
+        }
+
+        #[test]
+        fn trusts_only_regular_root_owned_non_writable_binaries() {
+            assert!(is_trusted_binary_metadata(true, 0, 0o755));
+            assert!(is_trusted_binary_metadata(true, 0, 0o4755));
+            assert!(!is_trusted_binary_metadata(false, 0, 0o755));
+            assert!(!is_trusted_binary_metadata(true, 1000, 0o755));
+            assert!(!is_trusted_binary_metadata(true, 0, 0o775));
+            assert!(!is_trusted_binary_metadata(true, 0, 0o757));
+            assert!(!is_trusted_binary_metadata(true, 0, 0o777));
+            assert!(!is_trusted_binary_metadata(true, 0, 0o664));
+            assert!(!is_trusted_binary_metadata(true, 0, 0o666));
+        }
+
+        #[test]
+        fn resolves_symlink_chains_and_rejects_loops() {
+            let dir = TempDir::new();
+            let target = create_file(&dir, "vcgencmd-real", 0o755);
+            let link1 = dir.path.join("vcgencmd-link1");
+            let link2 = dir.path.join("vcgencmd-link2");
+            symlink(&target, &link1).unwrap();
+            symlink("vcgencmd-link1", &link2).unwrap();
+
+            assert_eq!(resolve_symlink_target(&target).unwrap().0, target);
+            assert_eq!(resolve_symlink_target(&link1).unwrap().0, target);
+            assert_eq!(resolve_symlink_target(&link2).unwrap().0, target);
+
+            let loop_a = dir.path.join("loop-a");
+            let loop_b = dir.path.join("loop-b");
+            symlink(&loop_b, &loop_a).unwrap();
+            symlink(&loop_a, &loop_b).unwrap();
+            assert!(resolve_symlink_target(&loop_a).is_none());
+        }
+
+        #[test]
+        fn rejects_writable_and_untrusted_temp_binaries_even_via_symlink() {
+            let dir = TempDir::new();
+            let trusted_mode = create_file(&dir, "root-or-user-755", 0o755);
+            let owner = fs::metadata(&trusted_mode).unwrap().uid();
+            let expected = owner == 0;
+            let link = dir.path.join("link-to-755");
+            symlink(&trusted_mode, &link).unwrap();
+
+            assert_eq!(is_trusted_system_binary(&trusted_mode), expected);
+            assert_eq!(is_trusted_system_binary(&link), expected);
+
+            for (name, mode) in [
+                ("world-writable", 0o777),
+                ("world-writable-no-group", 0o757),
+                ("group-writable", 0o775),
+                ("group-writable-group-exec", 0o770),
+            ] {
+                let path = create_file(&dir, name, mode);
+                assert!(!is_trusted_system_binary(&path));
+                let symlink_path = dir.path.join(format!("{name}-link"));
+                symlink(&path, &symlink_path).unwrap();
+                assert!(!is_trusted_system_binary(&symlink_path));
+            }
+
+            let dir_path = dir.path.join("not-a-file");
+            fs::create_dir_all(&dir_path).unwrap();
+            assert!(!is_trusted_system_binary(&dir_path));
+        }
     }
 }
