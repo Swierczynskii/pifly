@@ -11,9 +11,12 @@ use tower::ServiceExt;
 
 use pifly::api;
 use pifly::collector::TelemetryCollector;
+#[cfg(target_os = "linux")]
 use pifly::collectors::LinuxCollector;
 use pifly::hub::{TelemetryHub, TooManyListeners};
-use pifly::model::{HealthResponse, ProcessInfo, SystemInfo, TelemetrySnapshot};
+#[cfg(target_os = "linux")]
+use pifly::model::ProcessInfo;
+use pifly::model::{HealthResponse, SystemInfo, TelemetrySnapshot};
 
 struct CountingCollector {
     snapshot_calls: Arc<AtomicUsize>,
@@ -236,6 +239,7 @@ async fn sse_stream_emits_telemetry_and_stops_when_dropped() {
     assert!(!hub.is_sampler_running());
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn live_linux_collector_and_processes_endpoint_work_without_root() {
     let hub = TelemetryHub::new(
