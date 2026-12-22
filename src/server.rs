@@ -37,7 +37,7 @@ impl HeaderScan {
                 (3, b'\n') => return true,
                 (3, b'\r') => 1,
                 (4, b'\n') => return true,
-                (4, b'\r') => 1,
+                (4, b'\r') => 3,
                 (_, b'\r') => 1,
                 (_, b'\n') => 4,
                 _ => 0,
@@ -244,5 +244,46 @@ impl AsyncWrite for TrackedStream {
 
     fn is_write_vectored(&self) -> bool {
         self.inner.is_write_vectored()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HeaderScan;
+
+    #[test]
+    fn header_scan_waits_for_partial_headers_and_split_terminator() {
+        let request = b"GET /api/stream HTTP/1.1\r\nHost: 127.0.0.1:9100\r\n\r\n";
+        for split in 1..request.len() {
+            let mut scan = HeaderScan::new();
+            assert!(!scan.feed(&request[..split]), "split {split}");
+            assert!(scan.feed(&request[split..]), "split {split}");
+        }
+    }
+
+    #[test]
+    fn header_scan_accepts_supported_terminators() {
+        let requests: &[&[u8]] = &[
+            b"GET / HTTP/1.1\r\nHost: x\r\n\r\n",
+            b"GET / HTTP/1.1\nHost: x\n\n",
+            b"GET / HTTP/1.1\r\nHost: x\r\n\n",
+            b"GET / HTTP/1.1\nHost: x\n\r\n",
+        ];
+        for request in requests {
+            let mut scan = HeaderScan::new();
+            assert!(scan.feed(request));
+        }
+    }
+
+    #[test]
+    fn header_scan_does_not_complete_on_single_line_ending() {
+        for prefix in [
+            &b"GET / HTTP/1.1\r\nHost: x\r\n"[..],
+            &b"GET / HTTP/1.1\nHost: x\n"[..],
+        ] {
+            let mut scan = HeaderScan::new();
+            assert!(!scan.feed(prefix));
+            assert!(scan.feed(b"\r\n"));
+        }
     }
 }

@@ -229,18 +229,23 @@ impl TelemetryHub {
         self.snapshot_frame_async().await.snapshot
     }
 
-    fn collect_frame(&self) -> TelemetryFrame {
+    fn collect_and_publish_frame(&self, generation: u64) {
         let mut guard = self.collector.lock().expect("collector lock poisoned");
         let snapshot = guard.collect_snapshot();
-        drop(guard);
-        TelemetryFrame::from_snapshot(snapshot)
+        let frame = TelemetryFrame::from_snapshot(snapshot);
+        let mut state = self.state.lock().expect("hub state lock poisoned");
+        if state.shutting_down || state.active_listeners == 0 || state.sampler_gen != generation {
+            return;
+        }
+        state.latest = Some((Instant::now(), frame.clone()));
+        let _ = self.tx.send_replace(Some(frame));
     }
 
-    async fn collect_frame_async(self: &Arc<Self>) -> TelemetryFrame {
+    async fn collect_and_publish_frame_async(self: &Arc<Self>, generation: u64) {
         let hub = Arc::clone(self);
-        tokio::task::spawn_blocking(move || hub.collect_frame())
+        tokio::task::spawn_blocking(move || hub.collect_and_publish_frame(generation))
             .await
-            .expect("frame collector task failed")
+            .expect("frame collector task failed");
     }
 
     fn release_listener(&self) {
@@ -291,19 +296,7 @@ async fn run_sampler(hub: Arc<TelemetryHub>, generation: u64, initial_delay: Dur
                     }
                 }
 
-                let frame = hub.collect_frame_async().await;
-
-                {
-                    let mut state = hub.state.lock().expect("hub state lock poisoned");
-                    if state.shutting_down
-                        || state.active_listeners == 0
-                        || state.sampler_gen != generation
-                    {
-                        break;
-                    }
-                    state.latest = Some((Instant::now(), frame.clone()));
-                    let _ = hub.tx.send_replace(Some(frame));
-                }
+                hub.collect_and_publish_frame_async(generation).await;
             }
         }
     }
@@ -354,5 +347,93 @@ impl Subscription {
 impl Drop for Subscription {
     fn drop(&mut self) {
         self.hub.release_listener();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::model::ProcessInfo;
+
+    struct OrderingCollector {
+        calls: Arc<AtomicUsize>,
+        barrier: Arc<Barrier>,
+        large_name: String,
+    }
+
+    impl TelemetryCollector for OrderingCollector {
+        fn collect_system_info(&self) -> SystemInfo {
+            SystemInfo::default()
+        }
+
+        fn collect_snapshot(&mut self) -> TelemetrySnapshot {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == 1 {
+                self.barrier.wait();
+                let processes = (0..4000)
+                    .map(|pid| ProcessInfo {
+                        pid,
+                        name: self.large_name.clone(),
+                        state: "S".to_string(),
+                        cpu_percent: 0.0,
+                        gpu_percent: None,
+                        memory_rss_bytes: 0,
+                        threads: 1,
+                    })
+                    .collect();
+                TelemetrySnapshot {
+                    timestamp_unix_ms: 1000,
+                    processes,
+                    ..TelemetrySnapshot::default()
+                }
+            } else {
+                TelemetrySnapshot {
+                    timestamp_unix_ms: 2000,
+                    ..TelemetrySnapshot::default()
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sampler_publish_does_not_overwrite_newer_snapshot_frame() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+        let hub = TelemetryHub::new(
+            Box::new(OrderingCollector {
+                calls: Arc::clone(&calls),
+                barrier: Arc::clone(&barrier),
+                large_name: "x".repeat(1024),
+            }),
+            Duration::ZERO,
+        );
+        {
+            let mut state = hub.state.lock().expect("hub state lock poisoned");
+            state.active_listeners = 1;
+        }
+
+        std::thread::scope(|scope| {
+            let sampler = {
+                let hub = Arc::clone(&hub);
+                scope.spawn(move || hub.collect_and_publish_frame(0))
+            };
+            let snapshot = {
+                let hub = Arc::clone(&hub);
+                scope.spawn(move || {
+                    barrier.wait();
+                    hub.snapshot_frame().snapshot
+                })
+            };
+            sampler.join().unwrap();
+            let snapshot = snapshot.join().unwrap();
+            assert_eq!(snapshot.timestamp_unix_ms, 2000);
+        });
+
+        let state = hub.state.lock().expect("hub state lock poisoned");
+        let (_, frame) = state.latest.as_ref().expect("latest frame missing");
+        assert_eq!(frame.snapshot.timestamp_unix_ms, 2000);
     }
 }
